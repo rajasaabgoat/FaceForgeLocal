@@ -8,6 +8,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
+import android.graphics.ImageDecoder
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
@@ -17,6 +18,7 @@ import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
 import android.net.Uri
+import android.os.Build
 import androidx.exifinterface.media.ExifInterface
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.face.Face
@@ -25,6 +27,7 @@ import com.google.mlkit.vision.face.FaceDetection
 import com.google.mlkit.vision.face.FaceDetector
 import com.google.mlkit.vision.face.FaceDetectorOptions
 import com.google.mlkit.vision.face.FaceLandmark
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.tasks.await
 import kotlin.math.hypot
 import kotlin.math.max
@@ -88,66 +91,117 @@ object FaceAligner {
         FaceDetection.getClient(options)
     }
 
-    fun loadExifCorrectedBitmap(context: Context, uri: Uri, maxDimension: Int = 2048): Bitmap? {
-        val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        context.contentResolver.openInputStream(uri)?.use { stream ->
-            BitmapFactory.decodeStream(stream, null, boundsOpts)
+    /**
+     * Crash-safe EXIF-corrected software ARGB_8888 bitmap loader.
+     * Uses ImageDecoder on API 28+ (handles HEIC, AVIF, WebP, PNG, 10-bit HDR, and EXIF automatically
+     * while downscaling during decode), with a safe BitmapFactory + ExifInterface fallback.
+     */
+    fun loadExifCorrectedBitmap(context: Context, uri: Uri, maxDimension: Int = 1600): Bitmap? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            try {
+                val source = ImageDecoder.createSource(context.contentResolver, uri)
+                val decoded = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                    decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                    decoder.isMutableRequired = true
+                    val w = info.size.width
+                    val h = info.size.height
+                    val maxSide = max(w, h)
+                    if (maxSide > maxDimension && maxSide > 0) {
+                        val scale = maxDimension.toFloat() / maxSide.toFloat()
+                        decoder.setTargetSize(
+                            (w * scale).roundToInt().coerceAtLeast(1),
+                            (h * scale).roundToInt().coerceAtLeast(1)
+                        )
+                    }
+                }
+                return ensureMutableArgb8888(decoded)
+            } catch (_: Throwable) {
+                // Fall through to BitmapFactory fallback
+            }
         }
-        if (boundsOpts.outWidth <= 0 || boundsOpts.outHeight <= 0) return null
 
-        var sampleSize = 1
-        while (max(boundsOpts.outWidth / sampleSize, boundsOpts.outHeight / sampleSize) > maxDimension) {
-            sampleSize *= 2
-        }
+        return try {
+            val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            context.contentResolver.openInputStream(uri)?.use { stream ->
+                BitmapFactory.decodeStream(stream, null, boundsOpts)
+            }
+            if (boundsOpts.outWidth <= 0 || boundsOpts.outHeight <= 0) return null
 
-        val decodeOpts = BitmapFactory.Options().apply {
-            inSampleSize = sampleSize
-            inPreferredConfig = Bitmap.Config.ARGB_8888
-            inMutable = true
-        }
+            var sampleSize = 1
+            while (max(boundsOpts.outWidth / sampleSize, boundsOpts.outHeight / sampleSize) > maxDimension) {
+                sampleSize *= 2
+            }
 
-        val rawBitmap = context.contentResolver.openInputStream(uri)?.use { stream ->
-            BitmapFactory.decodeStream(stream, null, decodeOpts)
-        } ?: return null
+            val decodeOpts = BitmapFactory.Options().apply {
+                inSampleSize = sampleSize
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+                inMutable = true
+            }
 
-        val exifOrientation = context.contentResolver.openInputStream(uri)?.use { stream ->
-            ExifInterface(stream).getAttributeInt(
-                ExifInterface.TAG_ORIENTATION,
+            val rawBitmap = context.contentResolver.openInputStream(uri)?.use { stream ->
+                BitmapFactory.decodeStream(stream, null, decodeOpts)
+            } ?: return null
+
+            if (rawBitmap.width <= 0 || rawBitmap.height <= 0) {
+                if (!rawBitmap.isRecycled) rawBitmap.recycle()
+                return null
+            }
+
+            val exifOrientation = try {
+                context.contentResolver.openInputStream(uri)?.use { stream ->
+                    ExifInterface(stream).getAttributeInt(
+                        ExifInterface.TAG_ORIENTATION,
+                        ExifInterface.ORIENTATION_NORMAL
+                    )
+                } ?: ExifInterface.ORIENTATION_NORMAL
+            } catch (_: Throwable) {
                 ExifInterface.ORIENTATION_NORMAL
-            )
-        } ?: ExifInterface.ORIENTATION_NORMAL
-
-        val matrix = Matrix()
-        when (exifOrientation) {
-            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
-            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
-            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
-            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.preScale(-1f, 1f)
-            ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.preScale(1f, -1f)
-            ExifInterface.ORIENTATION_TRANSPOSE -> {
-                matrix.postRotate(90f)
-                matrix.preScale(-1f, 1f)
             }
-            ExifInterface.ORIENTATION_TRANSVERSE -> {
-                matrix.postRotate(270f)
-                matrix.preScale(-1f, 1f)
+
+            val matrix = Matrix()
+            val curMax = max(rawBitmap.width, rawBitmap.height)
+            if (curMax > maxDimension) {
+                val s = maxDimension.toFloat() / curMax.toFloat()
+                matrix.postScale(s, s)
             }
-        }
+            when (exifOrientation) {
+                ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+                ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+                ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+                ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.preScale(-1f, 1f)
+                ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.preScale(1f, -1f)
+                ExifInterface.ORIENTATION_TRANSPOSE -> {
+                    matrix.postRotate(90f)
+                    matrix.preScale(-1f, 1f)
+                }
+                ExifInterface.ORIENTATION_TRANSVERSE -> {
+                    matrix.postRotate(270f)
+                    matrix.preScale(-1f, 1f)
+                }
+            }
 
-        val corrected = if (!matrix.isIdentity) {
-            val rotated = Bitmap.createBitmap(rawBitmap, 0, 0, rawBitmap.width, rawBitmap.height, matrix, true)
-            if (rotated != rawBitmap) rawBitmap.recycle()
-            rotated
-        } else {
-            rawBitmap
-        }
+            val transformed = if (!matrix.isIdentity) {
+                val rotated = Bitmap.createBitmap(rawBitmap, 0, 0, rawBitmap.width, rawBitmap.height, matrix, true)
+                if (rotated !== rawBitmap && !rawBitmap.isRecycled) rawBitmap.recycle()
+                rotated
+            } else {
+                rawBitmap
+            }
 
-        return if (corrected.config != Bitmap.Config.ARGB_8888) {
-            val copy = corrected.copy(Bitmap.Config.ARGB_8888, true)
-            corrected.recycle()
+            ensureMutableArgb8888(transformed)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun ensureMutableArgb8888(bitmap: Bitmap): Bitmap? {
+        if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) return null
+        return if (bitmap.config != Bitmap.Config.ARGB_8888 || !bitmap.isMutable) {
+            val copy = bitmap.copy(Bitmap.Config.ARGB_8888, true)
+            if (copy !== bitmap && !bitmap.isRecycled) bitmap.recycle()
             copy
         } else {
-            corrected
+            bitmap
         }
     }
 
@@ -182,6 +236,8 @@ object FaceAligner {
     }
 
     suspend fun detectAllFaces(bitmap: Bitmap, scrfd: ScrfdDetector? = null): List<DetectedFaceLandmarks> {
+        if (bitmap.isRecycled || bitmap.width < 16 || bitmap.height < 16) return emptyList()
+
         val merged = mutableListOf<DetectedFaceLandmarks>()
 
         val mlPrimary = runMlKitPass(bitmap, accurateDetector, 0f, 0f, 1f)
@@ -211,8 +267,9 @@ object FaceAligner {
         val padX = (scaledW * 0.25f).roundToInt()
         val padY = (scaledH * 0.25f).roundToInt()
 
-        val proxy = Bitmap.createBitmap(scaledW + padX * 2, scaledH + padY * 2, Bitmap.Config.ARGB_8888)
-        try {
+        var proxy: Bitmap? = null
+        return try {
+            proxy = Bitmap.createBitmap(scaledW + padX * 2, scaledH + padY * 2, Bitmap.Config.ARGB_8888)
             val canvas = Canvas(proxy)
             canvas.drawColor(Color.rgb(128, 128, 128))
             val contrast = 1.24f
@@ -228,11 +285,20 @@ object FaceAligner {
             val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
                 colorFilter = ColorMatrixColorFilter(cm)
             }
-            canvas.drawBitmap(bitmap, null, RectF(padX.toFloat(), padY.toFloat(), (padX + scaledW).toFloat(), (padY + scaledH).toFloat()), paint)
-            return runMlKitPass(proxy, accurateDetector, padX.toFloat(), padY.toFloat(), scale)
+            canvas.drawBitmap(
+                bitmap,
+                null,
+                RectF(padX.toFloat(), padY.toFloat(), (padX + scaledW).toFloat(), (padY + scaledH).toFloat()),
+                paint
+            )
+            runMlKitPass(proxy, accurateDetector, padX.toFloat(), padY.toFloat(), scale)
                 .sortedByDescending { it.boundingBoxArea }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            emptyList()
         } finally {
-            proxy.recycle()
+            if (proxy != null && !proxy.isRecycled) proxy.recycle()
         }
     }
 
@@ -260,8 +326,15 @@ object FaceAligner {
         padY: Float,
         scale: Float
     ): List<DetectedFaceLandmarks> {
-        val image = InputImage.fromBitmap(bitmap, 0)
-        val faces: List<Face> = detector.process(image).await()
+        if (bitmap.isRecycled || bitmap.width < 16 || bitmap.height < 16) return emptyList()
+        val faces: List<Face> = try {
+            val image = InputImage.fromBitmap(bitmap, 0)
+            detector.process(image).await()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            return emptyList()
+        }
         if (faces.isEmpty()) return emptyList()
 
         val invScale = 1f / scale
@@ -416,6 +489,7 @@ object FaceAligner {
     }
 
     fun warpFace(source: Bitmap, matrix: Matrix, cropSize: Int): Bitmap {
+        require(!source.isRecycled) { "Source bitmap was recycled" }
         val aligned = Bitmap.createBitmap(cropSize, cropSize, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(aligned)
         val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
@@ -489,15 +563,25 @@ object FaceAligner {
         var swapLightPixels: IntArray? = null
         var targetLightPixels: IntArray? = null
         if (lightBlend > 0.01f) {
-            val sSmall = Bitmap.createScaledBitmap(swapped512, 12, 12, true)
-            val tSmall = Bitmap.createScaledBitmap(targetAligned512, 12, 12, true)
-            val sSmooth = Bitmap.createScaledBitmap(sSmall, 512, 512, true)
-            val tSmooth = Bitmap.createScaledBitmap(tSmall, 512, 512, true)
-            swapLightPixels = IntArray(width * height)
-            targetLightPixels = IntArray(width * height)
-            sSmooth.getPixels(swapLightPixels, 0, width, 0, 0, width, height)
-            tSmooth.getPixels(targetLightPixels, 0, width, 0, 0, width, height)
-            sSmall.recycle(); tSmall.recycle(); sSmooth.recycle(); tSmooth.recycle()
+            var sSmall: Bitmap? = null
+            var tSmall: Bitmap? = null
+            var sSmooth: Bitmap? = null
+            var tSmooth: Bitmap? = null
+            try {
+                sSmall = Bitmap.createScaledBitmap(swapped512, 12, 12, true)
+                tSmall = Bitmap.createScaledBitmap(targetAligned512, 12, 12, true)
+                sSmooth = Bitmap.createScaledBitmap(sSmall, 512, 512, true)
+                tSmooth = Bitmap.createScaledBitmap(tSmall, 512, 512, true)
+                swapLightPixels = IntArray(width * height)
+                targetLightPixels = IntArray(width * height)
+                sSmooth.getPixels(swapLightPixels, 0, width, 0, 0, width, height)
+                tSmooth.getPixels(targetLightPixels, 0, width, 0, 0, width, height)
+            } finally {
+                if (sSmall != null && sSmall !== swapped512 && !sSmall.isRecycled) sSmall.recycle()
+                if (tSmall != null && tSmall !== targetAligned512 && !tSmall.isRecycled) tSmall.recycle()
+                if (sSmooth != null && sSmooth !== sSmall && !sSmooth.isRecycled) sSmooth.recycle()
+                if (tSmooth != null && tSmooth !== tSmall && !tSmooth.isRecycled) tSmooth.recycle()
+            }
         }
 
         val hasStats = count >= 500L && colorBlend > 0.01f
@@ -664,15 +748,10 @@ object FaceAligner {
                 setPixels(swapPixels, 0, width, 0, 0, width, height)
             }
         } finally {
-            maskBmp.recycle()
+            if (!maskBmp.isRecycled) maskBmp.recycle()
         }
     }
 
-    /**
-     * Contour-Adaptive Feathered Composite with Dynamic Blur Margin.
-     * Dynamically reserves (blurRadius + 8f) px inside the 512x512 canvas so
-     * high feather values (> 22px) never clip into a straight box seam.
-     */
     fun featherAndInverseComposite(
         fullTarget: Bitmap,
         swapped512: Bitmap,
@@ -682,6 +761,7 @@ object FaceAligner {
         edgeFeatherPx: Float = 22f,
         swapOpacity: Float = 1.0f
     ): Bitmap {
+        require(!fullTarget.isRecycled && !swapped512.isRecycled) { "Target or swapped bitmap was recycled" }
         val masked512 = Bitmap.createBitmap(512, 512, Bitmap.Config.ARGB_8888)
         try {
             val maskCanvas = Canvas(masked512)
@@ -756,7 +836,7 @@ object FaceAligner {
             finalCanvas.drawBitmap(masked512, inverseMatrix, blendPaint)
             return finalComposite
         } finally {
-            masked512.recycle()
+            if (!masked512.isRecycled) masked512.recycle()
         }
     }
 }
