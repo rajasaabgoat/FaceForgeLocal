@@ -6,7 +6,10 @@ import ai.onnxruntime.OrtSession
 import ai.onnxruntime.TensorInfo
 import android.content.Context
 import android.graphics.Bitmap
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -95,95 +98,149 @@ data class ExtractedIdentityResult(
 class FaceSwapPipeline(private val context: Context) {
 
     private val ortEnv: OrtEnvironment = OrtEnvironment.getEnvironment()
+    private val pipelineMutex = Mutex()
+    private val sessionLock = Any()
+
     private var arcfaceSession: OrtSession? = null
     private var inswapperSession: OrtSession? = null
     private var gfpganSession: OrtSession? = null
+    @Volatile
+    private var cachedEmap: FloatArray? = null
+
     val scrfdDetector: ScrfdDetector = ScrfdDetector(context)
 
-    // Official 512x512 emap matrix from assets/emap.bin (1,048,576 bytes, little-endian float32)
-    private val emapMatrix: FloatArray by lazy { loadEmapFromAssets() }
-
-    private fun loadEmapFromAssets(): FloatArray {
-        val bytes = context.assets.open("emap.bin").use { it.readBytes() }
-        require(bytes.size == 512 * 512 * 4) {
-            "Invalid emap.bin size: ${bytes.size} bytes (expected 1,048,576)"
-        }
-        val out = FloatArray(512 * 512)
-        ByteBuffer.wrap(bytes)
-            .order(ByteOrder.LITTLE_ENDIAN)
-            .asFloatBuffer()
-            .get(out)
-        return out
-    }
-
-    private fun createXnnpackSession(modelPath: String): OrtSession {
-        val opts = OrtSession.SessionOptions().apply {
-            setIntraOpNumThreads(4)
-            setInterOpNumThreads(1)
-            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-            try {
-                addXnnpack(mapOf("intra_op_num_threads" to "4"))
-            } catch (_: Exception) {
-                // Fall back cleanly to 4-thread CPU execution
+    private fun getEmapMatrix(): FloatArray {
+        cachedEmap?.let { return it }
+        synchronized(sessionLock) {
+            cachedEmap?.let { return it }
+            val bytes = try {
+                context.assets.open("emap.bin").use { it.readBytes() }
+            } catch (e: Exception) {
+                throw IllegalStateException("Missing emap.bin in APK assets. Rebuild with scripts/extract_emap.py.", e)
             }
-        }
-        return ortEnv.createSession(modelPath, opts)
-    }
-
-    @Synchronized
-    private fun ensureCoreSessionsLoaded(requireGfpgan: Boolean) {
-        if (arcfaceSession == null) {
-            val file = ModelDownloadManager.getModelFile(context, "w600k_r50.onnx")
-            require(file.exists() && file.length() > 100_000_000L) {
-                "Missing w600k_r50.onnx. Download models in the Models tab first."
+            require(bytes.size == 512 * 512 * 4) {
+                "Invalid emap.bin size: ${bytes.size} bytes (expected 1,048,576)"
             }
-            arcfaceSession = createXnnpackSession(file.absolutePath)
-        }
-        if (inswapperSession == null) {
-            val file = ModelDownloadManager.getModelFile(context, "inswapper_128.onnx")
-            require(file.exists() && file.length() > 300_000_000L) {
-                "Missing inswapper_128.onnx. Download models in the Models tab first."
-            }
-            inswapperSession = createXnnpackSession(file.absolutePath)
-        }
-        if (requireGfpgan && gfpganSession == null) {
-            val file = ModelDownloadManager.getModelFile(context, "GFPGANv1.4.onnx")
-            if (file.exists() && file.length() > 300_000_000L) {
-                gfpganSession = createXnnpackSession(file.absolutePath)
-            }
+            val out = FloatArray(512 * 512)
+            ByteBuffer.wrap(bytes)
+                .order(ByteOrder.LITTLE_ENDIAN)
+                .asFloatBuffer()
+                .get(out)
+            cachedEmap = out
+            return out
         }
     }
 
-    @Synchronized
+    /**
+     * Stable 4-thread ARM64 CPU session with low native RAM footprint.
+     * Avoids XNNPACK SIGSEGV crashes on dynamic/GAN graphs and prevents arena RAM hoarding.
+     */
+    private fun createSafeCpuSession(modelPath: String): OrtSession {
+        return OrtSession.SessionOptions().use { opts ->
+            opts.setIntraOpNumThreads(4)
+            opts.setInterOpNumThreads(1)
+            opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.BASIC_OPT)
+            opts.setCPUArenaAllocator(false)
+            opts.setMemoryPatternOptimization(false)
+            ortEnv.createSession(modelPath, opts)
+        }
+    }
+
+    private fun closeSessionSafely(session: OrtSession?) {
+        try {
+            session?.close()
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun releaseHeavySessionsExcept(keep: String) {
+        if (keep != "arcface" && arcfaceSession != null) {
+            closeSessionSafely(arcfaceSession)
+            arcfaceSession = null
+        }
+        if (keep != "inswapper" && inswapperSession != null) {
+            closeSessionSafely(inswapperSession)
+            inswapperSession = null
+        }
+        if (keep != "gfpgan" && gfpganSession != null) {
+            closeSessionSafely(gfpganSession)
+            gfpganSession = null
+        }
+        if (keep != "scrfd") {
+            scrfdDetector.close()
+        }
+    }
+
+    private fun ensureArcFaceSessionLocked(): OrtSession {
+        releaseHeavySessionsExcept(keep = "arcface")
+        arcfaceSession?.let { return it }
+        val file = ModelDownloadManager.getModelFile(context, "w600k_r50.onnx")
+        require(file.exists() && file.length() > 100_000_000L) {
+            "Missing w600k_r50.onnx. Download models in the Models tab first."
+        }
+        return createSafeCpuSession(file.absolutePath).also { arcfaceSession = it }
+    }
+
+    private fun ensureInSwapperSessionLocked(): OrtSession {
+        releaseHeavySessionsExcept(keep = "inswapper")
+        inswapperSession?.let { return it }
+        val file = ModelDownloadManager.getModelFile(context, "inswapper_128.onnx")
+        require(file.exists() && file.length() > 300_000_000L) {
+            "Missing inswapper_128.onnx. Download models in the Models tab first."
+        }
+        return createSafeCpuSession(file.absolutePath).also { inswapperSession = it }
+    }
+
+    private fun ensureGfpganSessionLocked(): OrtSession? {
+        releaseHeavySessionsExcept(keep = "gfpgan")
+        gfpganSession?.let { return it }
+        val file = ModelDownloadManager.getModelFile(context, "GFPGANv1.4.onnx")
+        if (!file.exists() || file.length() <= 300_000_000L) return null
+        return try {
+            createSafeCpuSession(file.absolutePath).also { gfpganSession = it }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     fun invalidateSession(modelId: String) {
-        when (modelId) {
-            "arcface" -> {
-                try { arcfaceSession?.close() } catch (_: Exception) {}
-                arcfaceSession = null
-            }
-            "inswapper" -> {
-                try { inswapperSession?.close() } catch (_: Exception) {}
-                inswapperSession = null
-            }
-            "gfpgan" -> {
-                try { gfpganSession?.close() } catch (_: Exception) {}
-                gfpganSession = null
-            }
-            "scrfd" -> {
-                scrfdDetector.close()
+        synchronized(sessionLock) {
+            when (modelId) {
+                "arcface" -> {
+                    closeSessionSafely(arcfaceSession)
+                    arcfaceSession = null
+                }
+                "inswapper" -> {
+                    closeSessionSafely(inswapperSession)
+                    inswapperSession = null
+                }
+                "gfpgan" -> {
+                    closeSessionSafely(gfpganSession)
+                    gfpganSession = null
+                }
+                "scrfd" -> {
+                    scrfdDetector.close()
+                }
             }
         }
     }
 
-    @Synchronized
     fun close() {
-        try { arcfaceSession?.close() } catch (_: Exception) {}
-        try { inswapperSession?.close() } catch (_: Exception) {}
-        try { gfpganSession?.close() } catch (_: Exception) {}
-        scrfdDetector.close()
-        arcfaceSession = null
-        inswapperSession = null
-        gfpganSession = null
+        synchronized(sessionLock) {
+            closeSessionSafely(arcfaceSession)
+            closeSessionSafely(inswapperSession)
+            closeSessionSafely(gfpganSession)
+            scrfdDetector.close()
+            arcfaceSession = null
+            inswapperSession = null
+            gfpganSession = null
+        }
+    }
+
+    private suspend fun postStatus(callback: (String) -> Unit, message: String) {
+        withContext(Dispatchers.Main.immediate) {
+            callback(message)
+        }
     }
 
     private fun allocateDirectFloatBuffer(numFloats: Int): FloatBuffer {
@@ -233,15 +290,22 @@ class FaceSwapPipeline(private val context: Context) {
 
     private fun l2Normalize(vec: FloatArray): FloatArray {
         var sumSq = 0.0
-        for (v in vec) sumSq += (v * v).toDouble()
+        for (v in vec) {
+            if (!v.isNaN() && !v.isInfinite()) {
+                sumSq += (v * v).toDouble()
+            }
+        }
         val norm = sqrt(sumSq).toFloat().coerceAtLeast(1e-10f)
-        return FloatArray(vec.size) { idx -> vec[idx] / norm }
+        return FloatArray(vec.size) { idx ->
+            val v = vec[idx]
+            if (v.isNaN() || v.isInfinite()) 0f else v / norm
+        }
     }
 
     fun transformEmbeddingWithEmap(meanArcFaceEmbedding: FloatArray): FloatArray {
         val normInput = l2Normalize(meanArcFaceEmbedding)
         val projected = FloatArray(512)
-        val emap = emapMatrix
+        val emap = getEmapMatrix()
         for (col in 0 until 512) {
             var acc = 0.0f
             for (row in 0 until 512) {
@@ -253,24 +317,25 @@ class FaceSwapPipeline(private val context: Context) {
     }
 
     fun extractArcFaceEmbedding(aligned112: Bitmap): FloatArray {
-        ensureCoreSessionsLoaded(requireGfpgan = false)
-        val session = arcfaceSession ?: throw IllegalStateException("ArcFace session not initialized")
+        return synchronized(sessionLock) {
+            val session = ensureArcFaceSessionLocked()
+            val inputBuffer = bitmapToRgbNchwDirectBuffer(aligned112, 112, 112, normalizeMinusOneToOne = true)
+            val inputName = session.inputNames.first()
+            val shape = longArrayOf(1L, 3L, 112L, 112L)
 
-        val inputBuffer = bitmapToRgbNchwDirectBuffer(aligned112, 112, 112, normalizeMinusOneToOne = true)
-        val inputName = session.inputNames.first()
-        val shape = longArrayOf(1L, 3L, 112L, 112L)
-
-        OnnxTensor.createTensor(ortEnv, inputBuffer, shape).use { inputTensor ->
-            session.run(mapOf(inputName to inputTensor)).use { result ->
-                val outTensor = result[0] as OnnxTensor
-                val fb = outTensor.floatBuffer
-                fb.rewind()
-                require(fb.remaining() >= 512) {
-                    "Unexpected ArcFace output size: ${fb.remaining()} floats"
+            OnnxTensor.createTensor(ortEnv, inputBuffer, shape).use { inputTensor ->
+                session.run(mapOf(inputName to inputTensor)).use { result ->
+                    val outTensor = result[0] as OnnxTensor
+                    val fb = outTensor.floatBuffer
+                        ?: throw IllegalStateException("ArcFace returned non-float output tensor")
+                    fb.rewind()
+                    require(fb.remaining() >= 512) {
+                        "Unexpected ArcFace output size: ${fb.remaining()} floats"
+                    }
+                    val rawEmbedding = FloatArray(512)
+                    fb.get(rawEmbedding)
+                    l2Normalize(rawEmbedding)
                 }
-                val rawEmbedding = FloatArray(512)
-                fb.get(rawEmbedding)
-                return l2Normalize(rawEmbedding)
             }
         }
     }
@@ -278,103 +343,122 @@ class FaceSwapPipeline(private val context: Context) {
     suspend fun extractSingleFaceEmbeddingFromManual(
         bitmap: Bitmap,
         manualFace: DetectedFaceLandmarks
-    ): Result<ExtractedIdentityResult> = withContext(Dispatchers.Default) {
-        try {
-            val matrix112 = FaceAligner.estimateSimilarityMatrix(manualFace.points5, FaceAligner.ARCFACE_DST_112)
-            val crop112 = FaceAligner.warpFace(bitmap, matrix112, 112)
+    ): Result<ExtractedIdentityResult> = pipelineMutex.withLock {
+        withContext(Dispatchers.Default) {
             try {
-                val emb = extractArcFaceEmbedding(crop112)
-                val avatar = IdentityProfileStore.encodeAvatarThumbnail(crop112)
-                Result.success(ExtractedIdentityResult(emb, 1, avatar))
-            } finally {
-                if (!crop112.isRecycled) crop112.recycle()
+                require(!bitmap.isRecycled) { "Selected source photo is no longer available." }
+                val matrix112 = FaceAligner.estimateSimilarityMatrix(manualFace.points5, FaceAligner.ARCFACE_DST_112)
+                val crop112 = FaceAligner.warpFace(bitmap, matrix112, 112)
+                try {
+                    val emb = extractArcFaceEmbedding(crop112)
+                    val avatar = IdentityProfileStore.encodeAvatarThumbnail(crop112)
+                    Result.success(ExtractedIdentityResult(emb, 1, avatar))
+                } finally {
+                    if (!crop112.isRecycled) crop112.recycle()
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Result.failure(Exception(t.message ?: "Failed to extract pinned source identity", t))
             }
-        } catch (e: Exception) {
-            Result.failure(e)
         }
     }
 
     suspend fun buildMultiPhotoIdentityEmbedding(
         bitmaps: List<Bitmap>,
         onStep: (String) -> Unit
-    ): Result<ExtractedIdentityResult> = withContext(Dispatchers.Default) {
-        try {
-            val validEmbeddings = mutableListOf<FloatArray>()
-            var firstAvatar: String? = null
+    ): Result<ExtractedIdentityResult> = pipelineMutex.withLock {
+        withContext(Dispatchers.Default) {
+            try {
+                val validEmbeddings = mutableListOf<FloatArray>()
+                var firstAvatar: String? = null
 
-            for ((index, bmp) in bitmaps.withIndex()) {
-                onStep("Analyzing source face ${index + 1}/${bitmaps.size} (ML Kit + SCRFD)...")
-                val detected = FaceAligner.detectAllFaces(bmp, scrfdDetector).firstOrNull() ?: continue
-                val matrix112 = FaceAligner.estimateSimilarityMatrix(detected.points5, FaceAligner.ARCFACE_DST_112)
-                val crop112 = FaceAligner.warpFace(bmp, matrix112, 112)
-                try {
-                    if (firstAvatar == null) {
-                        firstAvatar = IdentityProfileStore.encodeAvatarThumbnail(crop112)
+                for ((index, bmp) in bitmaps.withIndex()) {
+                    if (bmp.isRecycled || bmp.width < 16 || bmp.height < 16) continue
+                    postStatus(onStep, "Analyzing source face ${index + 1}/${bitmaps.size} (ML Kit + SCRFD)...")
+                    val detected = FaceAligner.detectAllFaces(bmp, scrfdDetector).firstOrNull() ?: continue
+                    val matrix112 = FaceAligner.estimateSimilarityMatrix(detected.points5, FaceAligner.ARCFACE_DST_112)
+                    val crop112 = FaceAligner.warpFace(bmp, matrix112, 112)
+                    try {
+                        if (firstAvatar == null) {
+                            firstAvatar = IdentityProfileStore.encodeAvatarThumbnail(crop112)
+                        }
+                        postStatus(onStep, "Extracting 512-D identity ${index + 1}/${bitmaps.size}...")
+                        validEmbeddings.add(extractArcFaceEmbedding(crop112))
+                    } finally {
+                        if (!crop112.isRecycled) crop112.recycle()
                     }
-                    validEmbeddings.add(extractArcFaceEmbedding(crop112))
-                } finally {
-                    if (!crop112.isRecycled) crop112.recycle()
                 }
-            }
 
-            if (validEmbeddings.isEmpty()) {
-                return@withContext Result.failure(
-                    IllegalArgumentException("No face auto-detected in source photo(s). Tap 'Manual 5-Pin Stylized Source' to mark 5 landmarks directly.")
-                )
-            }
+                if (validEmbeddings.isEmpty()) {
+                    return@withContext Result.failure(
+                        IllegalArgumentException("No face auto-detected in source photo(s). Tap 'Manual 5-Pin Stylized Source' to mark 5 landmarks directly.")
+                    )
+                }
 
-            val sumVec = FloatArray(512)
-            for (emb in validEmbeddings) {
-                for (i in 0 until 512) sumVec[i] += emb[i]
+                val sumVec = FloatArray(512)
+                for (emb in validEmbeddings) {
+                    for (i in 0 until 512) sumVec[i] += emb[i]
+                }
+                for (i in 0 until 512) sumVec[i] /= validEmbeddings.size.toFloat()
+                Result.success(ExtractedIdentityResult(l2Normalize(sumVec), validEmbeddings.size, firstAvatar))
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Result.failure(Exception(t.message ?: "Failed to extract source identity", t))
+            } finally {
+                scrfdDetector.close()
             }
-            for (i in 0 until 512) sumVec[i] /= validEmbeddings.size.toFloat()
-            Result.success(ExtractedIdentityResult(l2Normalize(sumVec), validEmbeddings.size, firstAvatar))
-        } catch (e: Exception) {
-            Result.failure(e)
         }
     }
 
     private fun runInSwapper128(alignedTarget128: Bitmap, meanArcFaceEmbedding: FloatArray): Bitmap {
-        val session = inswapperSession ?: throw IllegalStateException("InSwapper session not initialized")
+        return synchronized(sessionLock) {
+            val session = ensureInSwapperSessionLocked()
 
-        val imgBuffer = bitmapToRgbNchwDirectBuffer(alignedTarget128, 128, 128, normalizeMinusOneToOne = false)
-        val latent512 = transformEmbeddingWithEmap(meanArcFaceEmbedding)
-        val embBuffer = allocateDirectFloatBuffer(512).apply {
-            put(latent512)
-            rewind()
-        }
-
-        var imageInputName = "target"
-        var embInputName = "source"
-        for ((name, nodeInfo) in session.inputInfo) {
-            val tensorInfo = nodeInfo.info as? TensorInfo
-            val dims = tensorInfo?.shape
-            if (dims != null && dims.size == 4) {
-                imageInputName = name
-            } else if (dims != null && dims.size == 2) {
-                embInputName = name
+            val imgBuffer = bitmapToRgbNchwDirectBuffer(alignedTarget128, 128, 128, normalizeMinusOneToOne = false)
+            val latent512 = transformEmbeddingWithEmap(meanArcFaceEmbedding)
+            val embBuffer = allocateDirectFloatBuffer(512).apply {
+                put(latent512)
+                rewind()
             }
-        }
 
-        OnnxTensor.createTensor(ortEnv, imgBuffer, longArrayOf(1L, 3L, 128L, 128L)).use { imgTensor ->
-            OnnxTensor.createTensor(ortEnv, embBuffer, longArrayOf(1L, 512L)).use { embTensor ->
-                session.run(mapOf(imageInputName to imgTensor, embInputName to embTensor)).use { results ->
-                    val outTensor = results[0] as OnnxTensor
-                    val outBuf = outTensor.floatBuffer
-                    outBuf.rewind()
-                    val planeSize = 128 * 128
-                    val outFloats = FloatArray(3 * planeSize)
-                    outBuf.get(outFloats)
+            var imageInputName = "target"
+            var embInputName = "source"
+            for ((name, nodeInfo) in session.inputInfo) {
+                val tensorInfo = nodeInfo.info as? TensorInfo
+                val dims = tensorInfo?.shape
+                if (dims != null && dims.size == 4) {
+                    imageInputName = name
+                } else if (dims != null && dims.size == 2) {
+                    embInputName = name
+                }
+            }
 
-                    val outPixels = IntArray(planeSize)
-                    for (i in 0 until planeSize) {
-                        val r = safeToByte(outFloats[i] * 255.0f)
-                        val g = safeToByte(outFloats[planeSize + i] * 255.0f)
-                        val b = safeToByte(outFloats[2 * planeSize + i] * 255.0f)
-                        outPixels[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
-                    }
-                    return Bitmap.createBitmap(128, 128, Bitmap.Config.ARGB_8888).apply {
-                        setPixels(outPixels, 0, 128, 0, 0, 128, 128)
+            OnnxTensor.createTensor(ortEnv, imgBuffer, longArrayOf(1L, 3L, 128L, 128L)).use { imgTensor ->
+                OnnxTensor.createTensor(ortEnv, embBuffer, longArrayOf(1L, 512L)).use { embTensor ->
+                    session.run(mapOf(imageInputName to imgTensor, embInputName to embTensor)).use { results ->
+                        val outTensor = results[0] as OnnxTensor
+                        val outBuf = outTensor.floatBuffer
+                            ?: throw IllegalStateException("InSwapper returned non-float output tensor")
+                        outBuf.rewind()
+                        val planeSize = 128 * 128
+                        require(outBuf.remaining() >= 3 * planeSize) {
+                            "Unexpected InSwapper output size: ${outBuf.remaining()} floats"
+                        }
+                        val outFloats = FloatArray(3 * planeSize)
+                        outBuf.get(outFloats)
+
+                        val outPixels = IntArray(planeSize)
+                        for (i in 0 until planeSize) {
+                            val r = safeToByte(outFloats[i] * 255.0f)
+                            val g = safeToByte(outFloats[planeSize + i] * 255.0f)
+                            val b = safeToByte(outFloats[2 * planeSize + i] * 255.0f)
+                            outPixels[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                        }
+                        Bitmap.createBitmap(128, 128, Bitmap.Config.ARGB_8888).apply {
+                            setPixels(outPixels, 0, 128, 0, 0, 128, 128)
+                        }
                     }
                 }
             }
@@ -382,39 +466,46 @@ class FaceSwapPipeline(private val context: Context) {
     }
 
     private fun runGfpgan512WithFallback(bicubicUpscaled512: Bitmap): Bitmap {
-        val session = gfpganSession ?: return bicubicUpscaled512.copy(Bitmap.Config.ARGB_8888, true)
-        return try {
-            val inputBuffer = bitmapToRgbNchwDirectBuffer(bicubicUpscaled512, 512, 512, normalizeMinusOneToOne = true)
-            val inputName = session.inputNames.first()
-            OnnxTensor.createTensor(ortEnv, inputBuffer, longArrayOf(1L, 3L, 512L, 512L)).use { inputTensor ->
-                session.run(mapOf(inputName to inputTensor)).use { results ->
-                    val outTensor = results[0] as OnnxTensor
-                    val outBuf = outTensor.floatBuffer
-                    outBuf.rewind()
-                    val planeSize = 512 * 512
-                    val outFloats = FloatArray(3 * planeSize)
-                    outBuf.get(outFloats)
+        return synchronized(sessionLock) {
+            val session = ensureGfpganSessionLocked()
+                ?: return@synchronized bicubicUpscaled512.copy(Bitmap.Config.ARGB_8888, true)
+            try {
+                val inputBuffer = bitmapToRgbNchwDirectBuffer(bicubicUpscaled512, 512, 512, normalizeMinusOneToOne = true)
+                val inputName = session.inputNames.first()
+                OnnxTensor.createTensor(ortEnv, inputBuffer, longArrayOf(1L, 3L, 512L, 512L)).use { inputTensor ->
+                    session.run(mapOf(inputName to inputTensor)).use { results ->
+                        val outTensor = results[0] as OnnxTensor
+                        val outBuf = outTensor.floatBuffer
+                            ?: return@synchronized bicubicUpscaled512.copy(Bitmap.Config.ARGB_8888, true)
+                        outBuf.rewind()
+                        val planeSize = 512 * 512
+                        if (outBuf.remaining() < 3 * planeSize) {
+                            return@synchronized bicubicUpscaled512.copy(Bitmap.Config.ARGB_8888, true)
+                        }
+                        val outFloats = FloatArray(3 * planeSize)
+                        outBuf.get(outFloats)
 
-                    for (v in outFloats) {
-                        if (v.isNaN() || v.isInfinite()) {
-                            return bicubicUpscaled512.copy(Bitmap.Config.ARGB_8888, true)
+                        for (v in outFloats) {
+                            if (v.isNaN() || v.isInfinite()) {
+                                return@synchronized bicubicUpscaled512.copy(Bitmap.Config.ARGB_8888, true)
+                            }
+                        }
+
+                        val outPixels = IntArray(planeSize)
+                        for (i in 0 until planeSize) {
+                            val r = safeToByte((outFloats[i] + 1.0f) * 127.5f)
+                            val g = safeToByte((outFloats[planeSize + i] + 1.0f) * 127.5f)
+                            val b = safeToByte((outFloats[2 * planeSize + i] + 1.0f) * 127.5f)
+                            outPixels[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                        }
+                        Bitmap.createBitmap(512, 512, Bitmap.Config.ARGB_8888).apply {
+                            setPixels(outPixels, 0, 512, 0, 0, 512, 512)
                         }
                     }
-
-                    val outPixels = IntArray(planeSize)
-                    for (i in 0 until planeSize) {
-                        val r = safeToByte((outFloats[i] + 1.0f) * 127.5f)
-                        val g = safeToByte((outFloats[planeSize + i] + 1.0f) * 127.5f)
-                        val b = safeToByte((outFloats[2 * planeSize + i] + 1.0f) * 127.5f)
-                        outPixels[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
-                    }
-                    Bitmap.createBitmap(512, 512, Bitmap.Config.ARGB_8888).apply {
-                        setPixels(outPixels, 0, 512, 0, 0, 512, 512)
-                    }
                 }
+            } catch (_: Throwable) {
+                bicubicUpscaled512.copy(Bitmap.Config.ARGB_8888, true)
             }
-        } catch (_: Exception) {
-            bicubicUpscaled512.copy(Bitmap.Config.ARGB_8888, true)
         }
     }
 
@@ -424,94 +515,97 @@ class FaceSwapPipeline(private val context: Context) {
         selectedTargetFace: DetectedFaceLandmarks?,
         config: SwapConfig,
         onStatus: (String) -> Unit
-    ): Result<Bitmap> = withContext(Dispatchers.Default) {
-        val tempBitmaps = LinkedHashSet<Bitmap>()
-        fun track(bmp: Bitmap): Bitmap {
-            tempBitmaps.add(bmp)
-            return bmp
-        }
-
-        try {
-            val t0 = System.currentTimeMillis()
-            onStatus("Loading XNNPACK 4-thread ONNX engine...")
-            ensureCoreSessionsLoaded(requireGfpgan = config.useGfpganHd)
-
-            val targetFace = selectedTargetFace ?: run {
-                onStatus("Running hybrid ML Kit + SCRFD detection...")
-                FaceAligner.detectAllFaces(targetBitmap, scrfdDetector).firstOrNull()
-            } ?: return@withContext Result.failure(
-                IllegalArgumentException("Face not auto-detected. Use Manual 5-Pin mode to mark eyes, nose & mouth.")
-            )
-
-            onStatus("Aligning target crop (${targetFace.sourceTag})...")
-            val matrix128 = FaceAligner.estimateSimilarityMatrix(targetFace.points5, FaceAligner.INSWAPPER_DST_128)
-            val matrix512 = FaceAligner.estimateSimilarityMatrix(targetFace.points5, FaceAligner.GFPGAN_DST_512)
-
-            val alignedTarget128 = track(FaceAligner.warpFace(targetBitmap, matrix128, 128))
-            val alignedTarget512 = track(FaceAligner.warpFace(targetBitmap, matrix512, 512))
-
-            onStatus("Generating neural swap (128x128 RGB + emap.bin)...")
-            val swapped128 = track(runInSwapper128(alignedTarget128, meanSourceEmbedding))
-            val upscaled512 = track(Bitmap.createScaledBitmap(swapped128, 512, 512, true))
-
-            val detailed512: Bitmap = if (config.useGfpganHd && config.gfpganStrength > 0.01f) {
-                onStatus("Restoring 512x512 HD details with GFPGANv1.4...")
-                val gfpganRaw512 = track(runGfpgan512WithFallback(upscaled512))
-                track(FaceAligner.blendBitmaps512(upscaled512, gfpganRaw512, config.gfpganStrength))
-            } else {
-                upscaled512
+    ): Result<Bitmap> = pipelineMutex.withLock {
+        withContext(Dispatchers.Default) {
+            val tempBitmaps = LinkedHashSet<Bitmap>()
+            fun track(bmp: Bitmap): Bitmap {
+                tempBitmaps.add(bmp)
+                return bmp
             }
 
-            onStatus("Transferring YCbCr skin tone & directional lighting...")
-            val toneMatched512 = track(
-                FaceAligner.matchColorAndLighting512(
-                    swapped512 = detailed512,
-                    targetAligned512 = alignedTarget512,
-                    skinToneStrength = config.skinToneStrength,
-                    lightingStrength = config.lightingStrength
-                )
-            )
+            try {
+                require(!targetBitmap.isRecycled) { "Target image is no longer available." }
+                val t0 = System.currentTimeMillis()
 
-            val mouthFixed512: Bitmap = if (config.preserveInnerMouth) {
-                onStatus("Restoring target teeth & tongue inside lips...")
-                track(
-                    FaceAligner.restoreTargetInnerMouth512(
-                        swapped512 = toneMatched512,
+                val targetFace = selectedTargetFace ?: run {
+                    postStatus(onStatus, "Running hybrid ML Kit + SCRFD detection...")
+                    FaceAligner.detectAllFaces(targetBitmap, scrfdDetector).firstOrNull()
+                } ?: return@withContext Result.failure(
+                    IllegalArgumentException("Face not auto-detected. Use Manual 5-Pin mode to mark eyes, nose & mouth.")
+                )
+
+                postStatus(onStatus, "Aligning target crop (${targetFace.sourceTag})...")
+                val matrix128 = FaceAligner.estimateSimilarityMatrix(targetFace.points5, FaceAligner.INSWAPPER_DST_128)
+                val matrix512 = FaceAligner.estimateSimilarityMatrix(targetFace.points5, FaceAligner.GFPGAN_DST_512)
+
+                val alignedTarget128 = track(FaceAligner.warpFace(targetBitmap, matrix128, 128))
+                val alignedTarget512 = track(FaceAligner.warpFace(targetBitmap, matrix512, 512))
+
+                postStatus(onStatus, "Generating neural swap (128x128 RGB + emap.bin)...")
+                val swapped128 = track(runInSwapper128(alignedTarget128, meanSourceEmbedding))
+                val upscaled512 = track(Bitmap.createScaledBitmap(swapped128, 512, 512, true))
+
+                val detailed512: Bitmap = if (config.useGfpganHd && config.gfpganStrength > 0.01f) {
+                    postStatus(onStatus, "Restoring 512x512 HD details with GFPGANv1.4...")
+                    val gfpganRaw512 = track(runGfpgan512WithFallback(upscaled512))
+                    track(FaceAligner.blendBitmaps512(upscaled512, gfpganRaw512, config.gfpganStrength))
+                } else {
+                    upscaled512
+                }
+
+                postStatus(onStatus, "Transferring YCbCr skin tone & directional lighting...")
+                val toneMatched512 = track(
+                    FaceAligner.matchColorAndLighting512(
+                        swapped512 = detailed512,
                         targetAligned512 = alignedTarget512,
-                        forwardMatrix512 = matrix512,
-                        innerMouthPolygon = targetFace.innerMouthPolygon
+                        skinToneStrength = config.skinToneStrength,
+                        lightingStrength = config.lightingStrength
                     )
                 )
-            } else {
-                toneMatched512
-            }
 
-            val sharpened512: Bitmap = if (config.sharpenStrength > 0.02f) {
-                track(FaceAligner.applyMicroSharpen512(mouthFixed512, config.sharpenStrength))
-            } else {
-                mouthFixed512
-            }
+                val mouthFixed512: Bitmap = if (config.preserveInnerMouth) {
+                    postStatus(onStatus, "Restoring target teeth & tongue inside lips...")
+                    track(
+                        FaceAligner.restoreTargetInnerMouth512(
+                            swapped512 = toneMatched512,
+                            targetAligned512 = alignedTarget512,
+                            forwardMatrix512 = matrix512,
+                            innerMouthPolygon = targetFace.innerMouthPolygon
+                        )
+                    )
+                } else {
+                    toneMatched512
+                }
 
-            onStatus("Compositing with contour-adaptive feathered mask...")
-            val finalOutput = FaceAligner.featherAndInverseComposite(
-                fullTarget = targetBitmap,
-                swapped512 = sharpened512,
-                forwardMatrix512 = matrix512,
-                faceOvalPolygon = targetFace.faceOvalPolygon,
-                maskInset = config.maskInset,
-                edgeFeatherPx = config.edgeFeatherPx,
-                swapOpacity = config.swapOpacity
-            )
+                val sharpened512: Bitmap = if (config.sharpenStrength > 0.02f) {
+                    track(FaceAligner.applyMicroSharpen512(mouthFixed512, config.sharpenStrength))
+                } else {
+                    mouthFixed512
+                }
 
-            val elapsedSec = (System.currentTimeMillis() - t0) / 1000f
-            onStatus(String.format(Locale.US, "Complete in %.1fs • Drag divider to compare", elapsedSec))
-            Result.success(finalOutput)
-        } catch (e: Exception) {
-            Result.failure(e)
-        } finally {
-            for (bmp in tempBitmaps) {
-                if (bmp !== targetBitmap && !bmp.isRecycled) {
-                    bmp.recycle()
+                postStatus(onStatus, "Compositing with contour-adaptive feathered mask...")
+                val finalOutput = FaceAligner.featherAndInverseComposite(
+                    fullTarget = targetBitmap,
+                    swapped512 = sharpened512,
+                    forwardMatrix512 = matrix512,
+                    faceOvalPolygon = targetFace.faceOvalPolygon,
+                    maskInset = config.maskInset,
+                    edgeFeatherPx = config.edgeFeatherPx,
+                    swapOpacity = config.swapOpacity
+                )
+
+                val elapsedSec = (System.currentTimeMillis() - t0) / 1000f
+                postStatus(onStatus, String.format(Locale.US, "Complete in %.1fs • Drag divider to compare", elapsedSec))
+                Result.success(finalOutput)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Result.failure(Exception(t.message ?: "Face swap failed due to low memory or model error", t))
+            } finally {
+                for (bmp in tempBitmaps) {
+                    if (bmp !== targetBitmap && !bmp.isRecycled) {
+                        bmp.recycle()
+                    }
                 }
             }
         }
