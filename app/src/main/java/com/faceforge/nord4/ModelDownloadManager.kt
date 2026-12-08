@@ -1,12 +1,15 @@
 package com.faceforge.nord4
 
 import android.content.Context
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import kotlin.coroutines.coroutineContext
 
 data class ModelSpec(
     val id: String,
@@ -126,40 +129,50 @@ object ModelDownloadManager {
         try {
             val isSingleRequest = specs.size == 1
             for (spec in specs) {
+                coroutineContext.ensureActive()
                 val destFile = getModelFile(context, spec.fileName)
                 if (destFile.exists() && destFile.length() >= spec.minBytes) {
                     val mb = destFile.length() / (1024f * 1024f)
-                    onProgress(spec.title, mb, mb, 1f)
+                    withContext(Dispatchers.Main.immediate) {
+                        onProgress(spec.title, mb, mb, 1f)
+                    }
                     continue
                 }
 
                 val tempFile = File(modelsDir(context), "${spec.fileName}.part")
                 var success = false
-                var lastError: Exception? = null
+                var lastError: Throwable? = null
 
                 for (mirrorUrl in spec.mirrorUrls) {
+                    coroutineContext.ensureActive()
                     try {
                         if (tempFile.exists()) tempFile.delete()
                         downloadFromUrl(mirrorUrl, tempFile) { dlBytes, totalBytes ->
                             val dlMb = dlBytes / (1024f * 1024f)
                             val totMb = if (totalBytes > 0) totalBytes / (1024f * 1024f) else spec.approxMb.toFloat()
                             val frac = if (totalBytes > 0) (dlBytes.toFloat() / totalBytes).coerceIn(0f, 1f) else 0f
-                            onProgress(spec.title, dlMb, totMb, frac)
+                            withContext(Dispatchers.Main.immediate) {
+                                onProgress(spec.title, dlMb, totMb, frac)
+                            }
                         }
 
                         if (tempFile.exists() && tempFile.length() >= spec.minBytes) {
                             if (destFile.exists()) destFile.delete()
-                            tempFile.renameTo(destFile)
+                            if (!tempFile.renameTo(destFile)) {
+                                tempFile.copyTo(destFile, overwrite = true)
+                                tempFile.delete()
+                            }
                             success = true
                             break
                         }
-                    } catch (e: Exception) {
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (e: Throwable) {
                         lastError = e
                     }
                 }
 
                 if (!success) {
-                    // Only ignore optional failures during bulk download; report error if user explicitly tapped "Get"
                     if (spec.isOptional && !isSingleRequest) {
                         continue
                     }
@@ -169,60 +182,65 @@ object ModelDownloadManager {
                 }
             }
             Result.success(Unit)
-        } catch (e: Exception) {
-            Result.failure(e)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(Exception(t.message ?: "Model download failed", t))
         }
     }
 
-    private fun downloadFromUrl(
+    private suspend fun downloadFromUrl(
         urlString: String,
         dest: File,
-        onBytes: (Long, Long) -> Unit
+        onBytes: suspend (Long, Long) -> Unit
     ) {
         var currentUrl = urlString
         var redirects = 0
         while (redirects < 6) {
+            coroutineContext.ensureActive()
             val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 25_000
                 readTimeout = 45_000
                 instanceFollowRedirects = false
-                setRequestProperty("User-Agent", "FaceForgeStudio/3.1 (Android; arm64-v8a)")
+                setRequestProperty("User-Agent", "FaceForgeStudio/3.2 (Android; arm64-v8a)")
             }
-            conn.connect()
-            val code = conn.responseCode
-            if (code in 301..308) {
-                val location = conn.getHeaderField("Location") ?: break
-                currentUrl = URL(URL(currentUrl), location).toString()
-                conn.disconnect()
-                redirects++
-                continue
-            }
-            if (code != HttpURLConnection.HTTP_OK) {
-                conn.disconnect()
-                throw IllegalStateException("HTTP $code from $currentUrl")
-            }
-
-            val totalBytes = conn.contentLengthLong
-            conn.inputStream.use { input ->
-                FileOutputStream(dest).use { output ->
-                    val buffer = ByteArray(128 * 1024)
-                    var downloaded = 0L
-                    var lastReport = 0L
-                    while (true) {
-                        val read = input.read(buffer)
-                        if (read == -1) break
-                        output.write(buffer, 0, read)
-                        downloaded += read
-                        if (downloaded - lastReport >= 262_144L || downloaded == totalBytes) {
-                            onBytes(downloaded, totalBytes)
-                            lastReport = downloaded
-                        }
-                    }
-                    output.flush()
+            try {
+                conn.connect()
+                val code = conn.responseCode
+                if (code in 301..308) {
+                    val location = conn.getHeaderField("Location") ?: break
+                    currentUrl = URL(URL(currentUrl), location).toString()
+                    redirects++
+                    continue
                 }
+                if (code != HttpURLConnection.HTTP_OK) {
+                    throw IllegalStateException("HTTP $code from $currentUrl")
+                }
+
+                val totalBytes = conn.contentLengthLong
+                conn.inputStream.use { input ->
+                    FileOutputStream(dest).use { output ->
+                        val buffer = ByteArray(128 * 1024)
+                        var downloaded = 0L
+                        var lastReport = 0L
+                        while (true) {
+                            coroutineContext.ensureActive()
+                            val read = input.read(buffer)
+                            if (read == -1) break
+                            output.write(buffer, 0, read)
+                            downloaded += read
+                            if (downloaded - lastReport >= 262_144L || (totalBytes > 0 && downloaded == totalBytes)) {
+                                onBytes(downloaded, totalBytes)
+                                lastReport = downloaded
+                            }
+                        }
+                        output.flush()
+                    }
+                }
+                return
+            } finally {
+                conn.disconnect()
             }
-            conn.disconnect()
-            return
         }
         throw IllegalStateException("Too many redirects for $urlString")
     }
