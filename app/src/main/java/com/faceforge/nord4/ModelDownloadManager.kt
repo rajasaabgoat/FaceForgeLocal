@@ -9,6 +9,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.UnknownHostException
 import kotlin.coroutines.coroutineContext
 
 data class ModelSpec(
@@ -34,9 +35,10 @@ object ModelDownloadManager {
             approxMb = 166,
             isOptional = false,
             mirrorUrls = listOf(
-                "https://huggingface.co/public-data/insightface/resolve/main/models/buffalo_l/w600k_r50.onnx",
+                "https://huggingface.co/maze/faceX/resolve/main/w600k_r50.onnx",
+                "https://huggingface.co/yolkailtd/face-swap-models/resolve/main/insightface/models/buffalo_l/w600k_r50.onnx",
                 "https://huggingface.co/immich-app/buffalo_l/resolve/main/recognition/model.onnx",
-                "https://huggingface.co/Aitrepreneur/insightface/resolve/main/w600k_r50.onnx"
+                "https://hf-mirror.com/maze/faceX/resolve/main/w600k_r50.onnx"
             )
         ),
         ModelSpec(
@@ -49,8 +51,9 @@ object ModelDownloadManager {
             isOptional = false,
             mirrorUrls = listOf(
                 "https://huggingface.co/ezioruan/inswapper_128.onnx/resolve/main/inswapper_128.onnx",
-                "https://huggingface.co/deepinsight/inswapper/resolve/main/inswapper_128.onnx",
-                "https://huggingface.co/Aitrepreneur/insightface/resolve/main/inswapper_128.onnx"
+                "https://huggingface.co/ModelsLab/inswapper/resolve/main/inswapper_128.onnx",
+                "https://huggingface.co/datasets/Gourieff/ReActor/resolve/main/models/inswapper_128.onnx",
+                "https://hf-mirror.com/ezioruan/inswapper_128.onnx/resolve/main/inswapper_128.onnx"
             )
         ),
         ModelSpec(
@@ -63,8 +66,8 @@ object ModelDownloadManager {
             isOptional = false,
             mirrorUrls = listOf(
                 "https://huggingface.co/facefusion/models-3.0.0/resolve/main/gfpgan_1.4.onnx",
-                "https://huggingface.co/Aitrepreneur/insightface/resolve/main/GFPGANv1.4.onnx",
-                "https://huggingface.co/deepghs/imgutils-models/resolve/main/gfpgan/GFPGANv1.4.onnx"
+                "https://huggingface.co/datasets/Gourieff/ReActor/resolve/main/models/facerestore_models/GFPGANv1.4.onnx",
+                "https://hf-mirror.com/facefusion/models-3.0.0/resolve/main/gfpgan_1.4.onnx"
             )
         ),
         ModelSpec(
@@ -76,9 +79,10 @@ object ModelDownloadManager {
             approxMb = 17,
             isOptional = true,
             mirrorUrls = listOf(
-                "https://huggingface.co/public-data/insightface/resolve/main/models/buffalo_l/det_10g.onnx",
+                "https://huggingface.co/maze/faceX/resolve/main/det_10g.onnx",
+                "https://huggingface.co/Nomnommish/FaceDetection/resolve/main/det_10g.onnx",
                 "https://huggingface.co/immich-app/buffalo_l/resolve/main/detection/model.onnx",
-                "https://huggingface.co/MonsterMMORPG/tools/resolve/main/det_10g.onnx"
+                "https://hf-mirror.com/maze/faceX/resolve/main/det_10g.onnx"
             )
         )
     )
@@ -176,8 +180,13 @@ object ModelDownloadManager {
                     if (spec.isOptional && !isSingleRequest) {
                         continue
                     }
+                    val reason = when (lastError) {
+                        is UnknownHostException ->
+                            "Cannot reach server (DNS failed). Check internet or set Private DNS to dns.google in phone Settings."
+                        else -> lastError?.message ?: "All mirrors failed"
+                    }
                     return@withContext Result.failure(
-                        IllegalStateException("Failed to download ${spec.fileName}: ${lastError?.message ?: "All mirrors failed"}")
+                        IllegalStateException("Failed to download ${spec.fileName}: $reason")
                     )
                 }
             }
@@ -196,13 +205,14 @@ object ModelDownloadManager {
     ) {
         var currentUrl = urlString
         var redirects = 0
-        while (redirects < 6) {
+        while (redirects < 10) {
             coroutineContext.ensureActive()
             val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 25_000
                 readTimeout = 45_000
                 instanceFollowRedirects = false
-                setRequestProperty("User-Agent", "FaceForgeStudio/3.2 (Android; arm64-v8a)")
+                setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) FaceForgeStudio/3.2")
+                setRequestProperty("Accept", "*/*")
             }
             try {
                 conn.connect()
