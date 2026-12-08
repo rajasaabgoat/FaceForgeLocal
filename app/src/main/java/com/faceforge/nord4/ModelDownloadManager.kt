@@ -1,0 +1,229 @@
+package com.faceforge.nord4
+
+import android.content.Context
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+
+data class ModelSpec(
+    val id: String,
+    val title: String,
+    val subtitle: String,
+    val fileName: String,
+    val minBytes: Long,
+    val approxMb: Int,
+    val isOptional: Boolean = false,
+    val mirrorUrls: List<String>
+)
+
+object ModelDownloadManager {
+
+    val ALL_MODELS = listOf(
+        ModelSpec(
+            id = "arcface",
+            title = "ArcFace w600k_r50.onnx",
+            subtitle = "512-D facial identity encoder (RGB NCHW)",
+            fileName = "w600k_r50.onnx",
+            minBytes = 160_000_000L,
+            approxMb = 166,
+            isOptional = false,
+            mirrorUrls = listOf(
+                "https://huggingface.co/public-data/insightface/resolve/main/models/buffalo_l/w600k_r50.onnx",
+                "https://huggingface.co/immich-app/buffalo_l/resolve/main/recognition/model.onnx",
+                "https://huggingface.co/Aitrepreneur/insightface/resolve/main/w600k_r50.onnx"
+            )
+        ),
+        ModelSpec(
+            id = "inswapper",
+            title = "InSwapper inswapper_128.onnx",
+            subtitle = "Neural face swap generator paired with bundled emap.bin",
+            fileName = "inswapper_128.onnx",
+            minBytes = 500_000_000L,
+            approxMb = 528,
+            isOptional = false,
+            mirrorUrls = listOf(
+                "https://huggingface.co/ezioruan/inswapper_128.onnx/resolve/main/inswapper_128.onnx",
+                "https://huggingface.co/deepinsight/inswapper/resolve/main/inswapper_128.onnx",
+                "https://huggingface.co/Aitrepreneur/insightface/resolve/main/inswapper_128.onnx"
+            )
+        ),
+        ModelSpec(
+            id = "gfpgan",
+            title = "GFPGANv1.4.onnx",
+            subtitle = "512x512 HD skin, eye & texture restoration",
+            fileName = "GFPGANv1.4.onnx",
+            minBytes = 300_000_000L,
+            approxMb = 332,
+            isOptional = false,
+            mirrorUrls = listOf(
+                "https://huggingface.co/facefusion/models-3.0.0/resolve/main/gfpgan_1.4.onnx",
+                "https://huggingface.co/Aitrepreneur/insightface/resolve/main/GFPGANv1.4.onnx",
+                "https://huggingface.co/deepghs/imgutils-models/resolve/main/gfpgan/GFPGANv1.4.onnx"
+            )
+        ),
+        ModelSpec(
+            id = "scrfd",
+            title = "SCRFD det_10g.onnx (Anime / 3D / Multi-Face)",
+            subtitle = "InsightFace neural detector for CGI, stylized & angled faces",
+            fileName = "det_10g.onnx",
+            minBytes = 15_000_000L,
+            approxMb = 17,
+            isOptional = true,
+            mirrorUrls = listOf(
+                "https://huggingface.co/public-data/insightface/resolve/main/models/buffalo_l/det_10g.onnx",
+                "https://huggingface.co/immich-app/buffalo_l/resolve/main/detection/model.onnx",
+                "https://huggingface.co/MonsterMMORPG/tools/resolve/main/det_10g.onnx"
+            )
+        )
+    )
+
+    fun modelsDir(context: Context): File {
+        val dir = File(context.filesDir, "onnx_models")
+        if (!dir.exists()) dir.mkdirs()
+        return dir
+    }
+
+    fun getModelFile(context: Context, fileName: String): File = File(modelsDir(context), fileName)
+
+    fun isModelReady(context: Context, spec: ModelSpec): Boolean {
+        val f = getModelFile(context, spec.fileName)
+        return f.exists() && f.length() >= spec.minBytes
+    }
+
+    fun areCoreModelsReady(context: Context, requireGfpgan: Boolean = true): Boolean {
+        return ALL_MODELS.all { spec ->
+            when {
+                spec.isOptional -> true
+                !requireGfpgan && spec.id == "gfpgan" -> true
+                else -> isModelReady(context, spec)
+            }
+        }
+    }
+
+    fun getTotalStorageMb(context: Context): Float {
+        val bytes = ALL_MODELS.sumOf { spec ->
+            val f = getModelFile(context, spec.fileName)
+            if (f.exists()) f.length() else 0L
+        }
+        return bytes / (1024f * 1024f)
+    }
+
+    fun deleteModel(context: Context, spec: ModelSpec) {
+        val f = getModelFile(context, spec.fileName)
+        if (f.exists()) f.delete()
+        val part = File(modelsDir(context), "${spec.fileName}.part")
+        if (part.exists()) part.delete()
+    }
+
+    suspend fun downloadModels(
+        context: Context,
+        specs: List<ModelSpec>,
+        onProgress: (modelTitle: String, downloadedMb: Float, totalMb: Float, fraction: Float) -> Unit
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        try {
+            val isSingleRequest = specs.size == 1
+            for (spec in specs) {
+                val destFile = getModelFile(context, spec.fileName)
+                if (destFile.exists() && destFile.length() >= spec.minBytes) {
+                    val mb = destFile.length() / (1024f * 1024f)
+                    onProgress(spec.title, mb, mb, 1f)
+                    continue
+                }
+
+                val tempFile = File(modelsDir(context), "${spec.fileName}.part")
+                var success = false
+                var lastError: Exception? = null
+
+                for (mirrorUrl in spec.mirrorUrls) {
+                    try {
+                        if (tempFile.exists()) tempFile.delete()
+                        downloadFromUrl(mirrorUrl, tempFile) { dlBytes, totalBytes ->
+                            val dlMb = dlBytes / (1024f * 1024f)
+                            val totMb = if (totalBytes > 0) totalBytes / (1024f * 1024f) else spec.approxMb.toFloat()
+                            val frac = if (totalBytes > 0) (dlBytes.toFloat() / totalBytes).coerceIn(0f, 1f) else 0f
+                            onProgress(spec.title, dlMb, totMb, frac)
+                        }
+
+                        if (tempFile.exists() && tempFile.length() >= spec.minBytes) {
+                            if (destFile.exists()) destFile.delete()
+                            tempFile.renameTo(destFile)
+                            success = true
+                            break
+                        }
+                    } catch (e: Exception) {
+                        lastError = e
+                    }
+                }
+
+                if (!success) {
+                    // Only ignore optional failures during bulk download; report error if user explicitly tapped "Get"
+                    if (spec.isOptional && !isSingleRequest) {
+                        continue
+                    }
+                    return@withContext Result.failure(
+                        IllegalStateException("Failed to download ${spec.fileName}: ${lastError?.message ?: "All mirrors failed"}")
+                    )
+                }
+            }
+            Result.success(Unit)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    private fun downloadFromUrl(
+        urlString: String,
+        dest: File,
+        onBytes: (Long, Long) -> Unit
+    ) {
+        var currentUrl = urlString
+        var redirects = 0
+        while (redirects < 6) {
+            val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 25_000
+                readTimeout = 45_000
+                instanceFollowRedirects = false
+                setRequestProperty("User-Agent", "FaceForgeStudio/3.1 (Android; arm64-v8a)")
+            }
+            conn.connect()
+            val code = conn.responseCode
+            if (code in 301..308) {
+                val location = conn.getHeaderField("Location") ?: break
+                currentUrl = URL(URL(currentUrl), location).toString()
+                conn.disconnect()
+                redirects++
+                continue
+            }
+            if (code != HttpURLConnection.HTTP_OK) {
+                conn.disconnect()
+                throw IllegalStateException("HTTP $code from $currentUrl")
+            }
+
+            val totalBytes = conn.contentLengthLong
+            conn.inputStream.use { input ->
+                FileOutputStream(dest).use { output ->
+                    val buffer = ByteArray(128 * 1024)
+                    var downloaded = 0L
+                    var lastReport = 0L
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read == -1) break
+                        output.write(buffer, 0, read)
+                        downloaded += read
+                        if (downloaded - lastReport >= 262_144L || downloaded == totalBytes) {
+                            onBytes(downloaded, totalBytes)
+                            lastReport = downloaded
+                        }
+                    }
+                    output.flush()
+                }
+            }
+            conn.disconnect()
+            return
+        }
+        throw IllegalStateException("Too many redirects for $urlString")
+    }
+}
