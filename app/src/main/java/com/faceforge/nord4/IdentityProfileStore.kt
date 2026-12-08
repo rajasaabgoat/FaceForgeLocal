@@ -22,7 +22,7 @@ data class IdentityProfile(
         return try {
             val bytes = Base64.decode(avatarBase64, Base64.DEFAULT)
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             null
         }
     }
@@ -33,14 +33,14 @@ object IdentityProfileStore {
     private fun storeFile(context: Context): File = File(context.filesDir, "identity_profiles_v1.json")
 
     fun encodeAvatarThumbnail(faceCrop112: Bitmap?): String? {
-        if (faceCrop112 == null) return null
+        if (faceCrop112 == null || faceCrop112.isRecycled) return null
         return try {
             val scaled = Bitmap.createScaledBitmap(faceCrop112, 112, 112, true)
             val baos = ByteArrayOutputStream()
             scaled.compress(Bitmap.CompressFormat.JPEG, 82, baos)
-            if (scaled != faceCrop112) scaled.recycle()
+            if (scaled !== faceCrop112 && !scaled.isRecycled) scaled.recycle()
             Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             null
         }
     }
@@ -55,7 +55,7 @@ object IdentityProfileStore {
                 val obj = root.getJSONObject(i)
                 val embJson = obj.getJSONArray("embedding")
                 if (embJson.length() == 512) {
-                    val vec = FloatArray(512) { idx -> embJson.getDouble(idx).toFloat() }
+                    val vec = FloatArray(512) { idx -> embJson.optDouble(idx, 0.0).toFloat() }
                     list.add(
                         IdentityProfile(
                             id = obj.getString("id"),
@@ -68,7 +68,7 @@ object IdentityProfileStore {
                 }
             }
             list
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             emptyList()
         }
     }
@@ -81,11 +81,15 @@ object IdentityProfileStore {
         avatarBase64: String?
     ): IdentityProfile {
         val current = loadProfiles(context).toMutableList()
+        val sanitized = FloatArray(meanEmbedding.size) { i ->
+            val v = meanEmbedding[i]
+            if (v.isNaN() || v.isInfinite()) 0f else v
+        }
         val newProfile = IdentityProfile(
             id = UUID.randomUUID().toString(),
             name = name.trim().ifEmpty { "Identity #${current.size + 1}" },
             photoCount = photoCount,
-            meanArcFaceEmbedding = meanEmbedding,
+            meanArcFaceEmbedding = sanitized,
             avatarBase64 = avatarBase64
         )
         current.add(0, newProfile)
@@ -103,7 +107,10 @@ object IdentityProfileStore {
         val arr = JSONArray()
         for (p in profiles) {
             val embArr = JSONArray()
-            for (v in p.meanArcFaceEmbedding) embArr.put(v.toDouble())
+            for (v in p.meanArcFaceEmbedding) {
+                val safe = if (v.isNaN() || v.isInfinite()) 0.0 else v.toDouble()
+                embArr.put(safe)
+            }
             val obj = JSONObject().apply {
                 put("id", p.id)
                 put("name", p.name)
@@ -113,6 +120,12 @@ object IdentityProfileStore {
             }
             arr.put(obj)
         }
-        storeFile(context).writeText(arr.toString(), Charsets.UTF_8)
+        val target = storeFile(context)
+        val tmp = File(context.filesDir, "identity_profiles_v1.json.tmp")
+        tmp.writeText(arr.toString(), Charsets.UTF_8)
+        if (!tmp.renameTo(target)) {
+            tmp.copyTo(target, overwrite = true)
+            tmp.delete()
+        }
     }
 }
