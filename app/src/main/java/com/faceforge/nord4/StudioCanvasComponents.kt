@@ -54,6 +54,9 @@ fun BeforeAfterSplitPreview(
     swappedBitmap: Bitmap,
     modifier: Modifier = Modifier
 ) {
+    if (originalBitmap.isRecycled || swappedBitmap.isRecycled) return
+    if (swappedBitmap.width <= 0 || swappedBitmap.height <= 0) return
+
     val origImg = remember(originalBitmap) { originalBitmap.asImageBitmap() }
     val swapImg = remember(swappedBitmap) { swappedBitmap.asImageBitmap() }
     var splitFraction by remember(swappedBitmap) { mutableFloatStateOf(0.5f) }
@@ -90,6 +93,7 @@ fun BeforeAfterSplitPreview(
             }
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
+            if (originalBitmap.isRecycled || swappedBitmap.isRecycled) return@Canvas
             val bmpW = swappedBitmap.width.toFloat()
             val bmpH = swappedBitmap.height.toFloat()
             if (bmpW <= 0f || bmpH <= 0f) return@Canvas
@@ -186,11 +190,6 @@ fun BeforeAfterSplitPreview(
     }
 }
 
-/**
- * Interactive Target Canvas with scroll-safe pointer handling:
- * In Manual 5-Pin mode, touching near an existing pin immediately captures the gesture
- * on PointerEventPass.Initial and notifies the parent to lock vertical scrolling until release.
- */
 @Composable
 fun InteractiveTargetCanvas(
     bitmap: Bitmap,
@@ -204,6 +203,9 @@ fun InteractiveTargetCanvas(
     onPinDragActive: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) return
+
+    val imgBitmap = remember(bitmap) { bitmap.asImageBitmap() }
     var boxSize by remember { mutableStateOf(IntSize.Zero) }
     var draggingPinIndex by remember { mutableIntStateOf(-1) }
 
@@ -228,20 +230,22 @@ fun InteractiveTargetCanvas(
                     val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
                     val bw = boxSize.width.toFloat()
                     val bh = boxSize.height.toFloat()
-                    if (bw <= 0f || bh <= 0f) return@awaitEachGesture
+                    if (bw <= 0f || bh <= 0f || bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) {
+                        return@awaitEachGesture
+                    }
 
                     val scale = min(bw / bitmap.width, bh / bitmap.height)
+                    if (scale <= 0f) return@awaitEachGesture
                     val ox = (bw - bitmap.width * scale) / 2f
                     val oy = (bh - bitmap.height * scale) / 2f
 
                     fun toImageCoords(pos: Offset): Pair<Float, Float> {
-                        val ix = ((pos.x - ox) / scale).coerceIn(0f, bitmap.width - 1f)
-                        val iy = ((pos.y - oy) / scale).coerceIn(0f, bitmap.height - 1f)
+                        val ix = ((pos.x - ox) / scale).coerceIn(0f, (bitmap.width - 1).coerceAtLeast(0).toFloat())
+                        val iy = ((pos.y - oy) / scale).coerceIn(0f, (bitmap.height - 1).coerceAtLeast(0).toFloat())
                         return Pair(ix, iy)
                     }
 
                     if (latestManualMode) {
-                        // Check if user grabbed an existing pin (64px forgiving radius)
                         var hitIdx = -1
                         var bestDist = 64f
                         latestPins.forEachIndexed { idx, (px, py) ->
@@ -275,7 +279,6 @@ fun InteractiveTargetCanvas(
                                 latestOnPinDragActive(false)
                             }
                         } else {
-                            // Wait for release; if finger barely moved, treat as tap to place a new pin
                             var movedTooFar = false
                             var lastPos = down.position
                             while (true) {
@@ -315,7 +318,7 @@ fun InteractiveTargetCanvas(
         contentAlignment = Alignment.Center
     ) {
         Image(
-            bitmap = bitmap.asImageBitmap(),
+            bitmap = imgBitmap,
             contentDescription = "Target Image",
             contentScale = ContentScale.Fit,
             modifier = Modifier.fillMaxSize()
@@ -323,6 +326,7 @@ fun InteractiveTargetCanvas(
 
         if (boxSize.width > 0 && boxSize.height > 0) {
             Canvas(modifier = Modifier.fillMaxSize()) {
+                if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) return@Canvas
                 val scale = min(size.width / bitmap.width, size.height / bitmap.height)
                 val ox = (size.width - bitmap.width * scale) / 2f
                 val oy = (size.height - bitmap.height * scale) / 2f
