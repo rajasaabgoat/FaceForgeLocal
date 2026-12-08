@@ -100,11 +100,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
+import java.util.Locale
 import kotlin.math.roundToInt
 
 private val ObsidianBg = Color(0xFF09090B)
@@ -182,7 +184,7 @@ fun FaceForgeStudioRoot(pipeline: FaceSwapPipeline) {
         ModelDownloadManager.areCoreModelsReady(context, requireGfpgan = config.useGfpganHd)
     }
 
-    // Active Source Identity State (sourceBitmaps capped at 960px to keep RAM lean)
+    // Active Source Identity State (sourceBitmaps capped at 720px to keep RAM lean)
     val sourceBitmaps = remember { mutableStateListOf<Bitmap>() }
     var currentEmbedding by remember { mutableStateOf<FloatArray?>(null) }
     var currentAvatarBase64 by remember { mutableStateOf<String?>(null) }
@@ -208,7 +210,7 @@ fun FaceForgeStudioRoot(pipeline: FaceSwapPipeline) {
     var resultBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var isProcessing by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
-    var statusText by remember { mutableStateOf("Ready • XNNPACK 4-Thread RGB + SCRFD + YCbCr Lighting") }
+    var statusText by remember { mutableStateOf("Ready • 4-Thread ARM64 ONNX + SCRFD + YCbCr Lighting") }
 
     fun updateCustomConfig(transform: (SwapConfig) -> SwapConfig) {
         activePreset = null
@@ -216,22 +218,32 @@ fun FaceForgeStudioRoot(pipeline: FaceSwapPipeline) {
     }
 
     suspend fun runTargetScan(bmp: Bitmap) {
-        val faces = withContext(Dispatchers.Default) {
-            FaceAligner.detectAllFaces(bmp, pipeline.scrfdDetector)
-        }
-        detectedFaces = faces
-        selectedFaceIndex = 0
-        if (faces.isEmpty()) {
-            manualTargetMode = true
-            statusText = "No auto-face found — tap 5 pins on the character (drag any pin to fine-tune)."
-        } else {
-            manualTargetMode = false
-            val tag = faces[0].sourceTag
-            statusText = if (faces.size > 1) {
-                "Found ${faces.size} faces ($tag) — tap any box to choose who to swap."
-            } else {
-                "Face locked ($tag • ${bmp.width}x${bmp.height})."
+        try {
+            val faces = withContext(Dispatchers.Default) {
+                FaceAligner.detectAllFaces(bmp, pipeline.scrfdDetector)
             }
+            detectedFaces = faces
+            selectedFaceIndex = 0
+            if (faces.isEmpty()) {
+                manualTargetMode = true
+                statusText = "No auto-face found — tap 5 pins on the character (drag any pin to fine-tune)."
+            } else {
+                manualTargetMode = false
+                val tag = faces[0].sourceTag
+                statusText = if (faces.size > 1) {
+                    "Found ${faces.size} faces ($tag) — tap any box to choose who to swap."
+                } else {
+                    "Face locked ($tag • ${bmp.width}x${bmp.height})."
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            detectedFaces = emptyList()
+            selectedFaceIndex = 0
+            manualTargetMode = true
+            errorMessage = t.message ?: "Face scan failed — you can still place 5 manual pins."
+            statusText = "Auto-scan unavailable — tap 5 pins on the face."
         }
     }
 
@@ -243,40 +255,67 @@ fun FaceForgeStudioRoot(pipeline: FaceSwapPipeline) {
         }
         isProcessing = true
         errorMessage = null
-        val res = pipeline.buildMultiPhotoIdentityEmbedding(sourceBitmaps.toList()) { step -> statusText = step }
-        res.onSuccess { extracted ->
-            currentEmbedding = extracted.meanEmbedding
-            currentAvatarBase64 = extracted.avatarBase64
-            activeIdentityName = "Extracted (${extracted.validFaceCount}/${sourceBitmaps.size} photos)"
-            statusText = "512-D ArcFace identity ready (${extracted.validFaceCount} face(s) fused)."
-        }.onFailure { err ->
+        try {
+            val res = pipeline.buildMultiPhotoIdentityEmbedding(sourceBitmaps.toList()) { step ->
+                statusText = step
+            }
+            res.onSuccess { extracted ->
+                currentEmbedding = extracted.meanEmbedding
+                currentAvatarBase64 = extracted.avatarBase64
+                activeIdentityName = "Extracted (${extracted.validFaceCount}/${sourceBitmaps.size} photos)"
+                statusText = "512-D ArcFace identity ready (${extracted.validFaceCount} face(s) fused)."
+            }.onFailure { err ->
+                currentEmbedding = null
+                errorMessage = err.message ?: "Failed to extract source face."
+                statusText = "Auto-detect missed source face. Tap 'Manual 5-Pin Stylized Source' to mark 5 points."
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
             currentEmbedding = null
-            errorMessage = err.message
-            statusText = "Auto-detect missed source face. Tap 'Manual 5-Pin Source' to mark 5 points."
+            errorMessage = t.message ?: "Unexpected error extracting source identity."
+            statusText = "Source extraction failed."
+        } finally {
+            isProcessing = false
         }
-        isProcessing = false
     }
 
     val sourcePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
-        if (uris.isNotEmpty()) {
+        if (uris.isNotEmpty() && !isProcessing && !isDownloading) {
             scope.launch {
                 isProcessing = true
                 errorMessage = null
                 statusText = "Decoding source photos..."
-                val loaded = withContext(Dispatchers.IO) {
-                    uris.take(8).mapNotNull { FaceAligner.loadExifCorrectedBitmap(context, it, maxDimension = 960) }
+                try {
+                    val loaded = withContext(Dispatchers.IO) {
+                        uris.take(8).mapNotNull { uri ->
+                            FaceAligner.loadExifCorrectedBitmap(context, uri, maxDimension = 720)
+                        }
+                    }
+                    if (loaded.isEmpty()) {
+                        errorMessage = "Could not decode the selected reference photo(s)."
+                        statusText = "Please try another image."
+                    } else {
+                        sourceBitmaps.clear()
+                        sourceBitmaps.addAll(loaded)
+                        selectedProfileId = null
+                        currentEmbedding = null
+                        extractSourceNow()
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    errorMessage = t.message ?: "Could not load source photo(s)."
+                    statusText = "Source photo load failed."
+                } finally {
+                    isProcessing = false
                 }
-                sourceBitmaps.clear()
-                sourceBitmaps.addAll(loaded)
-                selectedProfileId = null
-                extractSourceNow()
-                isProcessing = false
             }
         }
     }
 
     val targetPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        if (uri != null) {
+        if (uri != null && !isProcessing && !isDownloading) {
             scope.launch {
                 isProcessing = true
                 errorMessage = null
@@ -285,17 +324,26 @@ fun FaceForgeStudioRoot(pipeline: FaceSwapPipeline) {
                 manualTargetPins.clear()
                 manualTargetFace = null
                 statusText = "Loading & scanning target image..."
-                val bmp = withContext(Dispatchers.IO) {
-                    FaceAligner.loadExifCorrectedBitmap(context, uri, maxDimension = 2048)
+                try {
+                    val bmp = withContext(Dispatchers.IO) {
+                        FaceAligner.loadExifCorrectedBitmap(context, uri, maxDimension = 1600)
+                    }
+                    if (bmp != null) {
+                        originalTargetBitmap = bmp
+                        targetBitmap = bmp
+                        runTargetScan(bmp)
+                    } else {
+                        errorMessage = "Could not decode target image."
+                        statusText = "Target load failed."
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    errorMessage = t.message ?: "Could not load target image."
+                    statusText = "Target load failed."
+                } finally {
+                    isProcessing = false
                 }
-                if (bmp != null) {
-                    originalTargetBitmap = bmp
-                    targetBitmap = bmp
-                    runTargetScan(bmp)
-                } else {
-                    errorMessage = "Could not decode target image."
-                }
-                isProcessing = false
             }
         }
     }
@@ -371,7 +419,7 @@ fun FaceForgeStudioRoot(pipeline: FaceSwapPipeline) {
             ) {
                 Column {
                     Text("FaceForge Studio", fontSize = 21.sp, fontWeight = FontWeight.Bold, color = TextMain)
-                    Text("v3.1 • Offline ONNX • Snapdragon 7+ Gen 3", fontSize = 11.sp, color = TextMuted)
+                    Text("v3.2 • Offline ONNX • Snapdragon 7+ Gen 3", fontSize = 11.sp, color = TextMuted)
                 }
                 Box(
                     modifier = Modifier
@@ -487,6 +535,7 @@ fun FaceForgeStudioRoot(pipeline: FaceSwapPipeline) {
                             }
                             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 OutlinedButton(
+                                    enabled = !isProcessing && !isDownloading,
                                     onClick = { sourcePicker.launch("image/*") },
                                     border = BorderStroke(1.dp, VioletAccent)
                                 ) {
@@ -495,7 +544,10 @@ fun FaceForgeStudioRoot(pipeline: FaceSwapPipeline) {
                                     Text("Pick", fontSize = 12.sp, color = TextMain)
                                 }
                                 if (currentEmbedding != null && selectedProfileId == null) {
-                                    IconButton(onClick = { showSaveProfileDialog = true }) {
+                                    IconButton(
+                                        enabled = !isProcessing,
+                                        onClick = { showSaveProfileDialog = true }
+                                    ) {
                                         Icon(Icons.Default.BookmarkAdd, contentDescription = "Save Profile", tint = VioletAccent)
                                     }
                                 }
@@ -510,26 +562,29 @@ fun FaceForgeStudioRoot(pipeline: FaceSwapPipeline) {
                                 savedProfiles.forEach { profile ->
                                     val sel = profile.id == selectedProfileId
                                     val thumb = remember(profile.id, profile.avatarBase64) { profile.decodeAvatarBitmap() }
+                                    val thumbImg = remember(thumb) {
+                                        if (thumb != null && !thumb.isRecycled) thumb.asImageBitmap() else null
+                                    }
                                     Row(
                                         modifier = Modifier
                                             .clip(RoundedCornerShape(12.dp))
                                             .background(if (sel) VioletTint else ElevatedBg)
                                             .border(1.dp, if (sel) VioletAccent else BorderHairline, RoundedCornerShape(12.dp))
-                                            .clickable {
+                                            .clickable(enabled = !isProcessing) {
                                                 selectedProfileId = profile.id
                                                 currentEmbedding = profile.meanArcFaceEmbedding
                                                 currentAvatarBase64 = profile.avatarBase64
                                                 activeIdentityName = "${profile.name} (${profile.photoCount}p)"
-                                                sourceBitmaps.clear() // Release temporary source picks from RAM
+                                                sourceBitmaps.clear()
                                                 statusText = "Switched active identity to '${profile.name}'."
                                             }
                                             .padding(horizontal = 8.dp, vertical = 6.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                                     ) {
-                                        if (thumb != null) {
+                                        if (thumbImg != null) {
                                             Image(
-                                                bitmap = thumb.asImageBitmap(),
+                                                bitmap = thumbImg,
                                                 contentDescription = null,
                                                 contentScale = ContentScale.Crop,
                                                 modifier = Modifier.size(26.dp).clip(CircleShape)
@@ -545,6 +600,7 @@ fun FaceForgeStudioRoot(pipeline: FaceSwapPipeline) {
 
                         if (sourceBitmaps.isNotEmpty() && coreModelsReady) {
                             OutlinedButton(
+                                enabled = !isProcessing && !isDownloading,
                                 onClick = { showManualSourcePinDialog = true },
                                 modifier = Modifier.fillMaxWidth(),
                                 border = BorderStroke(1.dp, if (currentEmbedding == null) AmberWarn else BorderHairline)
@@ -580,6 +636,7 @@ fun FaceForgeStudioRoot(pipeline: FaceSwapPipeline) {
                                     Icon(Icons.Default.Tune, contentDescription = "Tuning", tint = if (showStudioSliders) VioletAccent else TextMuted)
                                 }
                                 OutlinedButton(
+                                    enabled = !isProcessing && !isDownloading,
                                     onClick = { targetPicker.launch("image/*") },
                                     border = BorderStroke(1.dp, VioletAccent)
                                 ) {
@@ -688,15 +745,23 @@ fun FaceForgeStudioRoot(pipeline: FaceSwapPipeline) {
                                 Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                                     if (groupSwapHistory.isNotEmpty() && !manualTargetMode) {
                                         TextButton(
+                                            enabled = !isProcessing,
                                             onClick = {
                                                 scope.launch {
                                                     isProcessing = true
-                                                    val prev = groupSwapHistory.removeAt(groupSwapHistory.lastIndex)
-                                                    targetBitmap = prev
-                                                    resultBitmap = null
-                                                    runTargetScan(prev)
-                                                    statusText = "Reverted last group swap pass."
-                                                    isProcessing = false
+                                                    try {
+                                                        val prev = groupSwapHistory.removeAt(groupSwapHistory.lastIndex)
+                                                        targetBitmap = prev
+                                                        resultBitmap = null
+                                                        runTargetScan(prev)
+                                                        statusText = "Reverted last group swap pass."
+                                                    } catch (ce: CancellationException) {
+                                                        throw ce
+                                                    } catch (t: Throwable) {
+                                                        errorMessage = t.message ?: "Failed to revert pass."
+                                                    } finally {
+                                                        isProcessing = false
+                                                    }
                                                 }
                                             }
                                         ) {
@@ -740,13 +805,13 @@ fun FaceForgeStudioRoot(pipeline: FaceSwapPipeline) {
                             }
                         }
 
-                        // Preview Area: Split-Screen Curtain (compares against untouched original!) OR Interactive Target Canvas
+                        // Preview Area: Split-Screen Curtain OR Interactive Target Canvas
                         val origBmp = originalTargetBitmap ?: targetBitmap
                         val tgtBmp = targetBitmap
                         val resBmp = resultBitmap
-                        if (origBmp != null && resBmp != null) {
+                        if (origBmp != null && resBmp != null && !origBmp.isRecycled && !resBmp.isRecycled) {
                             BeforeAfterSplitPreview(originalBitmap = origBmp, swappedBitmap = resBmp)
-                        } else if (tgtBmp != null) {
+                        } else if (tgtBmp != null && !tgtBmp.isRecycled) {
                             InteractiveTargetCanvas(
                                 bitmap = tgtBmp,
                                 detectedFaces = detectedFaces,
@@ -758,12 +823,14 @@ fun FaceForgeStudioRoot(pipeline: FaceSwapPipeline) {
                                 manualMode = manualTargetMode,
                                 manualPins = manualTargetPins,
                                 onAddPin = { x, y ->
-                                    manualTargetPins.add(Pair(x, y))
-                                    if (manualTargetPins.size == 5) {
-                                        manualTargetFace = FaceAligner.createFromManualPoints(manualTargetPins.toList())
-                                        statusText = "5 manual landmarks locked! Drag any pin to adjust."
-                                    } else {
-                                        statusText = PIN_STEPS[manualTargetPins.size]
+                                    if (manualTargetPins.size < 5) {
+                                        manualTargetPins.add(Pair(x, y))
+                                        if (manualTargetPins.size == 5) {
+                                            manualTargetFace = FaceAligner.createFromManualPoints(manualTargetPins.toList())
+                                            statusText = "5 manual landmarks locked! Drag any pin to adjust."
+                                        } else {
+                                            statusText = PIN_STEPS[manualTargetPins.size]
+                                        }
                                     }
                                 },
                                 onMovePin = { idx, nx, ny ->
@@ -780,6 +847,7 @@ fun FaceForgeStudioRoot(pipeline: FaceSwapPipeline) {
 
                         // Main Action Button (Strictly requires activeTargetFace != null)
                         val canForge = !isProcessing &&
+                            !isDownloading &&
                             coreModelsReady &&
                             currentEmbedding != null &&
                             targetBitmap != null &&
@@ -799,19 +867,27 @@ fun FaceForgeStudioRoot(pipeline: FaceSwapPipeline) {
                                 scope.launch {
                                     isProcessing = true
                                     errorMessage = null
-                                    val swapRes = pipeline.executeSwap(
-                                        meanSourceEmbedding = emb,
-                                        targetBitmap = tgt,
-                                        selectedTargetFace = face,
-                                        config = config
-                                    ) { step -> statusText = step }
+                                    try {
+                                        val swapRes = pipeline.executeSwap(
+                                            meanSourceEmbedding = emb,
+                                            targetBitmap = tgt,
+                                            selectedTargetFace = face,
+                                            config = config
+                                        ) { step -> statusText = step }
 
-                                    swapRes.onSuccess { outBmp -> resultBitmap = outBmp }
-                                        .onFailure { err ->
-                                            errorMessage = err.message
-                                            statusText = "Swap failed."
-                                        }
-                                    isProcessing = false
+                                        swapRes.onSuccess { outBmp -> resultBitmap = outBmp }
+                                            .onFailure { err ->
+                                                errorMessage = err.message ?: "Swap failed."
+                                                statusText = "Swap failed."
+                                            }
+                                    } catch (ce: CancellationException) {
+                                        throw ce
+                                    } catch (t: Throwable) {
+                                        errorMessage = t.message ?: "Swap failed unexpectedly."
+                                        statusText = "Swap failed."
+                                    } finally {
+                                        isProcessing = false
+                                    }
                                 }
                             },
                             enabled = canForge,
@@ -877,21 +953,32 @@ fun FaceForgeStudioRoot(pipeline: FaceSwapPipeline) {
                                 }
 
                                 OutlinedButton(
+                                    enabled = !isProcessing,
                                     onClick = {
                                         val committed = resultBitmap ?: return@OutlinedButton
                                         val previousTarget = targetBitmap
                                         scope.launch {
                                             isProcessing = true
-                                            if (previousTarget != null) {
-                                                groupSwapHistory.add(previousTarget)
+                                            try {
+                                                if (previousTarget != null) {
+                                                    if (groupSwapHistory.size >= 5) {
+                                                        groupSwapHistory.removeAt(0)
+                                                    }
+                                                    groupSwapHistory.add(previousTarget)
+                                                }
+                                                targetBitmap = committed
+                                                resultBitmap = null
+                                                manualTargetPins.clear()
+                                                manualTargetFace = null
+                                                runTargetScan(committed)
+                                                statusText = "Pass #${groupSwapHistory.size} committed! Pick another face to multi-swap."
+                                            } catch (ce: CancellationException) {
+                                                throw ce
+                                            } catch (t: Throwable) {
+                                                errorMessage = t.message ?: "Failed to commit pass."
+                                            } finally {
+                                                isProcessing = false
                                             }
-                                            targetBitmap = committed
-                                            resultBitmap = null
-                                            manualTargetPins.clear()
-                                            manualTargetFace = null
-                                            runTargetScan(committed)
-                                            statusText = "Pass #${groupSwapHistory.size} committed! Pick another face to multi-swap."
-                                            isProcessing = false
                                         }
                                     },
                                     modifier = Modifier.weight(1.3f),
@@ -926,6 +1013,7 @@ fun FaceForgeStudioRoot(pipeline: FaceSwapPipeline) {
                         )
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button(
+                                enabled = !isProcessing && !isDownloading,
                                 onClick = { sourcePicker.launch("image/*") },
                                 modifier = Modifier.weight(1f),
                                 colors = ButtonDefaults.buttonColors(containerColor = VioletAccent)
@@ -936,6 +1024,7 @@ fun FaceForgeStudioRoot(pipeline: FaceSwapPipeline) {
                             }
                             if (currentEmbedding != null && selectedProfileId == null) {
                                 OutlinedButton(
+                                    enabled = !isProcessing,
                                     onClick = { showSaveProfileDialog = true },
                                     border = BorderStroke(1.dp, VioletAccent)
                                 ) {
@@ -947,6 +1036,7 @@ fun FaceForgeStudioRoot(pipeline: FaceSwapPipeline) {
                         }
                         if (sourceBitmaps.isNotEmpty() && coreModelsReady) {
                             OutlinedButton(
+                                enabled = !isProcessing && !isDownloading,
                                 onClick = { showManualSourcePinDialog = true },
                                 modifier = Modifier.fillMaxWidth(),
                                 border = BorderStroke(1.dp, AmberWarn)
@@ -975,8 +1065,11 @@ fun FaceForgeStudioRoot(pipeline: FaceSwapPipeline) {
                     savedProfiles.forEach { profile ->
                         val isSel = profile.id == selectedProfileId
                         val avatarBmp = remember(profile.id, profile.avatarBase64) { profile.decodeAvatarBitmap() }
+                        val avatarImg = remember(avatarBmp) {
+                            if (avatarBmp != null && !avatarBmp.isRecycled) avatarBmp.asImageBitmap() else null
+                        }
                         Card(
-                            modifier = Modifier.fillMaxWidth().clickable {
+                            modifier = Modifier.fillMaxWidth().clickable(enabled = !isProcessing) {
                                 selectedProfileId = profile.id
                                 currentEmbedding = profile.meanArcFaceEmbedding
                                 currentAvatarBase64 = profile.avatarBase64
@@ -993,9 +1086,9 @@ fun FaceForgeStudioRoot(pipeline: FaceSwapPipeline) {
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(12.dp)
                             ) {
-                                if (avatarBmp != null) {
+                                if (avatarImg != null) {
                                     Image(
-                                        bitmap = avatarBmp.asImageBitmap(),
+                                        bitmap = avatarImg,
                                         contentDescription = profile.name,
                                         contentScale = ContentScale.Crop,
                                         modifier = Modifier.size(48.dp).clip(CircleShape).border(1.dp, VioletAccent, CircleShape)
@@ -1046,7 +1139,7 @@ fun FaceForgeStudioRoot(pipeline: FaceSwapPipeline) {
                     Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text("Offline ONNX Runtime Engine", fontWeight = FontWeight.SemiBold, fontSize = 15.sp, color = TextMain)
                         Text(
-                            "Storage used: ${String.format("%.1f", totalUsedMb)} MB • Official 512x512 emap.bin pre-bundled in APK assets • XNNPACK 4-Thread CPU.",
+                            "Storage used: ${String.format(Locale.US, "%.1f", totalUsedMb)} MB • Official 512x512 emap.bin pre-bundled in APK assets • 4-Thread ARM64 CPU.",
                             fontSize = 12.sp,
                             color = TextMuted
                         )
@@ -1062,22 +1155,30 @@ fun FaceForgeStudioRoot(pipeline: FaceSwapPipeline) {
                             Text(dlStats, fontSize = 11.sp, color = TextMuted)
                         } else {
                             Button(
+                                enabled = !isProcessing,
                                 onClick = {
                                     scope.launch {
                                         isDownloading = true
                                         errorMessage = null
-                                        val res = ModelDownloadManager.downloadModels(context, ModelDownloadManager.ALL_MODELS) { title, dlMb, totMb, frac ->
-                                            dlTitle = title
-                                            dlProgress = frac
-                                            dlStats = String.format("%.1f MB / %.1f MB (%.0f%%)", dlMb, totMb, frac * 100f)
+                                        try {
+                                            val res = ModelDownloadManager.downloadModels(context, ModelDownloadManager.ALL_MODELS) { title, dlMb, totMb, frac ->
+                                                dlTitle = title
+                                                dlProgress = frac
+                                                dlStats = String.format(Locale.US, "%.1f MB / %.1f MB (%.0f%%)", dlMb, totMb, frac * 100f)
+                                            }
+                                            ModelDownloadManager.ALL_MODELS.forEach { pipeline.invalidateSession(it.id) }
+                                            modelsRefreshTick++
+                                            res.onSuccess {
+                                                statusText = "All neural models verified!"
+                                                if (sourceBitmaps.isNotEmpty() && currentEmbedding == null) extractSourceNow()
+                                            }.onFailure { err -> errorMessage = err.message ?: "Download failed." }
+                                        } catch (ce: CancellationException) {
+                                            throw ce
+                                        } catch (t: Throwable) {
+                                            errorMessage = t.message ?: "Download failed."
+                                        } finally {
+                                            isDownloading = false
                                         }
-                                        isDownloading = false
-                                        ModelDownloadManager.ALL_MODELS.forEach { pipeline.invalidateSession(it.id) }
-                                        modelsRefreshTick++
-                                        res.onSuccess {
-                                            statusText = "All neural models verified!"
-                                            if (sourceBitmaps.isNotEmpty() && currentEmbedding == null) extractSourceNow()
-                                        }.onFailure { err -> errorMessage = err.message }
                                     }
                                 },
                                 modifier = Modifier.fillMaxWidth(),
@@ -1130,17 +1231,24 @@ fun FaceForgeStudioRoot(pipeline: FaceSwapPipeline) {
                                         scope.launch {
                                             isDownloading = true
                                             errorMessage = null
-                                            val res = ModelDownloadManager.downloadModels(context, listOf(spec)) { title, dlMb, totMb, frac ->
-                                                dlTitle = title
-                                                dlProgress = frac
-                                                dlStats = String.format("%.1f MB / %.1f MB (%.0f%%)", dlMb, totMb, frac * 100f)
+                                            try {
+                                                val res = ModelDownloadManager.downloadModels(context, listOf(spec)) { title, dlMb, totMb, frac ->
+                                                    dlTitle = title
+                                                    dlProgress = frac
+                                                    dlStats = String.format(Locale.US, "%.1f MB / %.1f MB (%.0f%%)", dlMb, totMb, frac * 100f)
+                                                }
+                                                pipeline.invalidateSession(spec.id)
+                                                modelsRefreshTick++
+                                                res.onSuccess {
+                                                    statusText = "${spec.fileName} ready."
+                                                }.onFailure { err -> errorMessage = err.message ?: "Download failed." }
+                                            } catch (ce: CancellationException) {
+                                                throw ce
+                                            } catch (t: Throwable) {
+                                                errorMessage = t.message ?: "Download failed."
+                                            } finally {
+                                                isDownloading = false
                                             }
-                                            isDownloading = false
-                                            pipeline.invalidateSession(spec.id)
-                                            modelsRefreshTick++
-                                            res.onSuccess {
-                                                statusText = "${spec.fileName} ready."
-                                            }.onFailure { err -> errorMessage = err.message }
                                         }
                                     }
                                 ) { Text("Get", color = VioletAccent) }
@@ -1171,20 +1279,25 @@ fun FaceForgeStudioRoot(pipeline: FaceSwapPipeline) {
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             sourceBitmaps.forEachIndexed { idx, thumb ->
-                                Image(
-                                    bitmap = thumb.asImageBitmap(),
-                                    contentDescription = "Source ${idx + 1}",
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier
-                                        .size(44.dp)
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .border(
-                                            width = if (idx == safeIdx) 2.dp else 1.dp,
-                                            color = if (idx == safeIdx) VioletAccent else BorderHairline,
-                                            shape = RoundedCornerShape(8.dp)
-                                        )
-                                        .clickable { selectedSrcIdx = idx }
-                                )
+                                val thumbImg = remember(thumb) {
+                                    if (!thumb.isRecycled) thumb.asImageBitmap() else null
+                                }
+                                if (thumbImg != null) {
+                                    Image(
+                                        bitmap = thumbImg,
+                                        contentDescription = "Source ${idx + 1}",
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier
+                                            .size(44.dp)
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .border(
+                                                width = if (idx == safeIdx) 2.dp else 1.dp,
+                                                color = if (idx == safeIdx) VioletAccent else BorderHairline,
+                                                shape = RoundedCornerShape(8.dp)
+                                            )
+                                            .clickable { selectedSrcIdx = idx }
+                                    )
+                                }
                             }
                         }
                     }
@@ -1194,22 +1307,24 @@ fun FaceForgeStudioRoot(pipeline: FaceSwapPipeline) {
                         fontSize = 12.sp,
                         color = if (srcPins.size == 5) EmeraldOk else AmberWarn
                     )
-                    InteractiveTargetCanvas(
-                        bitmap = srcBmp,
-                        detectedFaces = emptyList(),
-                        selectedFaceIndex = 0,
-                        onSelectFace = {},
-                        manualMode = true,
-                        manualPins = srcPins,
-                        onAddPin = { x, y -> if (srcPins.size < 5) srcPins.add(Pair(x, y)) },
-                        onMovePin = { idx, nx, ny -> if (idx in srcPins.indices) srcPins[idx] = Pair(nx, ny) },
-                        modifier = Modifier.height(250.dp)
-                    )
+                    if (!srcBmp.isRecycled) {
+                        InteractiveTargetCanvas(
+                            bitmap = srcBmp,
+                            detectedFaces = emptyList(),
+                            selectedFaceIndex = 0,
+                            onSelectFace = {},
+                            manualMode = true,
+                            manualPins = srcPins,
+                            onAddPin = { x, y -> if (srcPins.size < 5) srcPins.add(Pair(x, y)) },
+                            onMovePin = { idx, nx, ny -> if (idx in srcPins.indices) srcPins[idx] = Pair(nx, ny) },
+                            modifier = Modifier.height(250.dp)
+                        )
+                    }
                 }
             },
             confirmButton = {
                 TextButton(
-                    enabled = srcPins.size == 5,
+                    enabled = srcPins.size == 5 && !isProcessing,
                     onClick = {
                         val manual = FaceAligner.createFromManualPoints(srcPins.toList())
                         showManualSourcePinDialog = false
@@ -1217,14 +1332,23 @@ fun FaceForgeStudioRoot(pipeline: FaceSwapPipeline) {
                             isProcessing = true
                             errorMessage = null
                             statusText = "Extracting 512-D ArcFace identity from pinned source..."
-                            val res = pipeline.extractSingleFaceEmbeddingFromManual(srcBmp, manual)
-                            res.onSuccess { ex ->
-                                currentEmbedding = ex.meanEmbedding
-                                currentAvatarBase64 = ex.avatarBase64
-                                activeIdentityName = "Manual Pinned Source (Photo #${safeIdx + 1})"
-                                statusText = "Pinned source identity extracted!"
-                            }.onFailure { err -> errorMessage = err.message }
-                            isProcessing = false
+                            try {
+                                val res = pipeline.extractSingleFaceEmbeddingFromManual(srcBmp, manual)
+                                res.onSuccess { ex ->
+                                    currentEmbedding = ex.meanEmbedding
+                                    currentAvatarBase64 = ex.avatarBase64
+                                    activeIdentityName = "Manual Pinned Source (Photo #${safeIdx + 1})"
+                                    statusText = "Pinned source identity extracted!"
+                                }.onFailure { err ->
+                                    errorMessage = err.message ?: "Failed to extract pinned source."
+                                }
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (t: Throwable) {
+                                errorMessage = t.message ?: "Failed to extract pinned source."
+                            } finally {
+                                isProcessing = false
+                            }
                         }
                     }
                 ) { Text("Extract Identity", color = VioletAccent) }
@@ -1257,19 +1381,23 @@ fun FaceForgeStudioRoot(pipeline: FaceSwapPipeline) {
             confirmButton = {
                 TextButton(onClick = {
                     val emb = currentEmbedding ?: return@TextButton
-                    val saved = IdentityProfileStore.saveProfile(
-                        context = context,
-                        name = newProfileName,
-                        photoCount = sourceBitmaps.size.coerceAtLeast(1),
-                        meanEmbedding = emb,
-                        avatarBase64 = currentAvatarBase64
-                    )
-                    savedProfiles = IdentityProfileStore.loadProfiles(context)
-                    selectedProfileId = saved.id
-                    activeIdentityName = "${saved.name} (${saved.photoCount}p)"
-                    sourceBitmaps.clear()
-                    newProfileName = ""
-                    showSaveProfileDialog = false
+                    try {
+                        val saved = IdentityProfileStore.saveProfile(
+                            context = context,
+                            name = newProfileName,
+                            photoCount = sourceBitmaps.size.coerceAtLeast(1),
+                            meanEmbedding = emb,
+                            avatarBase64 = currentAvatarBase64
+                        )
+                        savedProfiles = IdentityProfileStore.loadProfiles(context)
+                        selectedProfileId = saved.id
+                        activeIdentityName = "${saved.name} (${saved.photoCount}p)"
+                        sourceBitmaps.clear()
+                        newProfileName = ""
+                        showSaveProfileDialog = false
+                    } catch (t: Throwable) {
+                        errorMessage = t.message ?: "Failed to save profile."
+                    }
                 }) { Text("Save", color = VioletAccent) }
             },
             dismissButton = {
@@ -1305,6 +1433,7 @@ private fun SliderRow(
 
 private suspend fun saveBitmapToGallery(context: Context, bitmap: Bitmap): Uri? = withContext(Dispatchers.IO) {
     try {
+        if (bitmap.isRecycled) return@withContext null
         val filename = "FaceForge_Studio_${System.currentTimeMillis()}.png"
         val resolver = context.contentResolver
         val contentValues = ContentValues().apply {
@@ -1328,7 +1457,7 @@ private suspend fun saveBitmapToGallery(context: Context, bitmap: Bitmap): Uri? 
             resolver.update(imageUri, contentValues, null, null)
         }
         imageUri
-    } catch (_: Exception) {
+    } catch (_: Throwable) {
         null
     }
 }
@@ -1336,21 +1465,26 @@ private suspend fun saveBitmapToGallery(context: Context, bitmap: Bitmap): Uri? 
 private suspend fun shareBitmap(context: Context, bitmap: Bitmap) {
     val shareUri = withContext(Dispatchers.IO) {
         try {
+            if (bitmap.isRecycled) return@withContext null
             val dir = File(context.cacheDir, "shared_swaps").apply { if (!exists()) mkdirs() }
             val file = File(dir, "FaceForge_Share_${System.currentTimeMillis()}.png")
             FileOutputStream(file).use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
             FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             null
         }
     }
     if (shareUri != null) {
-        val intent = Intent(Intent.ACTION_SEND).apply {
-            type = "image/png"
-            putExtra(Intent.EXTRA_STREAM, shareUri)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        try {
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = "image/png"
+                putExtra(Intent.EXTRA_STREAM, shareUri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            context.startActivity(Intent.createChooser(intent, "Share Swapped Photo"))
+        } catch (_: Throwable) {
+            Toast.makeText(context, "Could not launch share sheet", Toast.LENGTH_SHORT).show()
         }
-        context.startActivity(Intent.createChooser(intent, "Share Swapped Photo"))
     } else {
         Toast.makeText(context, "Could not prepare image for sharing", Toast.LENGTH_SHORT).show()
     }
