@@ -9,8 +9,8 @@ TEMP_ONNX = Path("temp_inswapper.onnx")
 
 MIRRORS = [
     "https://huggingface.co/ezioruan/inswapper_128.onnx/resolve/main/inswapper_128.onnx",
-    "https://huggingface.co/deepinsight/inswapper/resolve/main/inswapper_128.onnx",
-    "https://huggingface.co/Aitrepreneur/insightface/resolve/main/inswapper_128.onnx",
+    "https://huggingface.co/ModelsLab/inswapper/resolve/main/inswapper_128.onnx",
+    "https://huggingface.co/datasets/Gourieff/ReActor/resolve/main/models/inswapper_128.onnx",
 ]
 
 def download_inswapper() -> None:
