@@ -11,6 +11,7 @@ import kotlinx.coroutines.withContext
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
+import java.util.Locale
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
@@ -29,19 +30,59 @@ data class SwapConfig(
 enum class SwapPreset(val label: String, val config: SwapConfig) {
     NATURAL(
         "Natural",
-        SwapConfig(useGfpganHd = true, gfpganStrength = 0.72f, skinToneStrength = 0.82f, lightingStrength = 0.55f, preserveInnerMouth = true, maskInset = 0.93f, edgeFeatherPx = 24f, sharpenStrength = 0.15f, swapOpacity = 1.0f)
+        SwapConfig(
+            useGfpganHd = true,
+            gfpganStrength = 0.72f,
+            skinToneStrength = 0.82f,
+            lightingStrength = 0.55f,
+            preserveInnerMouth = true,
+            maskInset = 0.93f,
+            edgeFeatherPx = 24f,
+            sharpenStrength = 0.15f,
+            swapOpacity = 1.0f
+        )
     ),
     STUDIO_HD(
         "Studio HD",
-        SwapConfig(useGfpganHd = true, gfpganStrength = 0.92f, skinToneStrength = 0.78f, lightingStrength = 0.45f, preserveInnerMouth = true, maskInset = 0.95f, edgeFeatherPx = 20f, sharpenStrength = 0.25f, swapOpacity = 1.0f)
+        SwapConfig(
+            useGfpganHd = true,
+            gfpganStrength = 0.92f,
+            skinToneStrength = 0.78f,
+            lightingStrength = 0.45f,
+            preserveInnerMouth = true,
+            maskInset = 0.95f,
+            edgeFeatherPx = 20f,
+            sharpenStrength = 0.25f,
+            swapOpacity = 1.0f
+        )
     ),
     ANIME_3D(
         "Anime / 3D",
-        SwapConfig(useGfpganHd = true, gfpganStrength = 0.65f, skinToneStrength = 0.60f, lightingStrength = 0.30f, preserveInnerMouth = false, maskInset = 0.90f, edgeFeatherPx = 26f, sharpenStrength = 0.12f, swapOpacity = 0.96f)
+        SwapConfig(
+            useGfpganHd = true,
+            gfpganStrength = 0.65f,
+            skinToneStrength = 0.60f,
+            lightingStrength = 0.30f,
+            preserveInnerMouth = false,
+            maskInset = 0.90f,
+            edgeFeatherPx = 26f,
+            sharpenStrength = 0.12f,
+            swapOpacity = 0.96f
+        )
     ),
     FAST_RAW(
         "Fast Raw",
-        SwapConfig(useGfpganHd = false, gfpganStrength = 0.0f, skinToneStrength = 0.80f, lightingStrength = 0.50f, preserveInnerMouth = true, maskInset = 0.94f, edgeFeatherPx = 22f, sharpenStrength = 0.18f, swapOpacity = 1.0f)
+        SwapConfig(
+            useGfpganHd = false,
+            gfpganStrength = 0.0f,
+            skinToneStrength = 0.80f,
+            lightingStrength = 0.50f,
+            preserveInnerMouth = true,
+            maskInset = 0.94f,
+            edgeFeatherPx = 22f,
+            sharpenStrength = 0.18f,
+            swapOpacity = 1.0f
+        )
     )
 }
 
@@ -59,6 +100,7 @@ class FaceSwapPipeline(private val context: Context) {
     private var gfpganSession: OrtSession? = null
     val scrfdDetector: ScrfdDetector = ScrfdDetector(context)
 
+    // Official 512x512 emap matrix from assets/emap.bin (1,048,576 bytes, little-endian float32)
     private val emapMatrix: FloatArray by lazy { loadEmapFromAssets() }
 
     private fun loadEmapFromAssets(): FloatArray {
@@ -82,6 +124,7 @@ class FaceSwapPipeline(private val context: Context) {
             try {
                 addXnnpack(mapOf("intra_op_num_threads" to "4"))
             } catch (_: Exception) {
+                // Fall back cleanly to 4-thread CPU execution
             }
         }
         return ortEnv.createSession(modelPath, opts)
@@ -91,10 +134,16 @@ class FaceSwapPipeline(private val context: Context) {
     private fun ensureCoreSessionsLoaded(requireGfpgan: Boolean) {
         if (arcfaceSession == null) {
             val file = ModelDownloadManager.getModelFile(context, "w600k_r50.onnx")
+            require(file.exists() && file.length() > 100_000_000L) {
+                "Missing w600k_r50.onnx. Download models in the Models tab first."
+            }
             arcfaceSession = createXnnpackSession(file.absolutePath)
         }
         if (inswapperSession == null) {
             val file = ModelDownloadManager.getModelFile(context, "inswapper_128.onnx")
+            require(file.exists() && file.length() > 300_000_000L) {
+                "Missing inswapper_128.onnx. Download models in the Models tab first."
+            }
             inswapperSession = createXnnpackSession(file.absolutePath)
         }
         if (requireGfpgan && gfpganSession == null) {
@@ -144,6 +193,14 @@ class FaceSwapPipeline(private val context: Context) {
             .asFloatBuffer()
     }
 
+    private fun safeToByte(value0To255: Float): Int {
+        if (value0To255.isNaN() || value0To255.isInfinite()) return 0
+        return value0To255.coerceIn(0f, 255f).roundToInt()
+    }
+
+    /**
+     * Strict RGB NCHW direct native ByteBuffer conversion (NO BGR).
+     */
     private fun bitmapToRgbNchwDirectBuffer(
         bitmap: Bitmap,
         width: Int,
@@ -208,6 +265,9 @@ class FaceSwapPipeline(private val context: Context) {
                 val outTensor = result[0] as OnnxTensor
                 val fb = outTensor.floatBuffer
                 fb.rewind()
+                require(fb.remaining() >= 512) {
+                    "Unexpected ArcFace output size: ${fb.remaining()} floats"
+                }
                 val rawEmbedding = FloatArray(512)
                 fb.get(rawEmbedding)
                 return l2Normalize(rawEmbedding)
@@ -227,7 +287,7 @@ class FaceSwapPipeline(private val context: Context) {
                 val avatar = IdentityProfileStore.encodeAvatarThumbnail(crop112)
                 Result.success(ExtractedIdentityResult(emb, 1, avatar))
             } finally {
-                crop112.recycle()
+                if (!crop112.isRecycled) crop112.recycle()
             }
         } catch (e: Exception) {
             Result.failure(e)
@@ -253,7 +313,7 @@ class FaceSwapPipeline(private val context: Context) {
                     }
                     validEmbeddings.add(extractArcFaceEmbedding(crop112))
                 } finally {
-                    crop112.recycle()
+                    if (!crop112.isRecycled) crop112.recycle()
                 }
             }
 
@@ -289,8 +349,11 @@ class FaceSwapPipeline(private val context: Context) {
         for ((name, nodeInfo) in session.inputInfo) {
             val tensorInfo = nodeInfo.info as? TensorInfo
             val dims = tensorInfo?.shape
-            if (dims != null && dims.size == 4) imageInputName = name
-            else if (dims != null && dims.size == 2) embInputName = name
+            if (dims != null && dims.size == 4) {
+                imageInputName = name
+            } else if (dims != null && dims.size == 2) {
+                embInputName = name
+            }
         }
 
         OnnxTensor.createTensor(ortEnv, imgBuffer, longArrayOf(1L, 3L, 128L, 128L)).use { imgTensor ->
@@ -305,9 +368,9 @@ class FaceSwapPipeline(private val context: Context) {
 
                     val outPixels = IntArray(planeSize)
                     for (i in 0 until planeSize) {
-                        val r = (outFloats[i] * 255.0f).roundToInt().coerceIn(0, 255)
-                        val g = (outFloats[planeSize + i] * 255.0f).roundToInt().coerceIn(0, 255)
-                        val b = (outFloats[2 * planeSize + i] * 255.0f).roundToInt().coerceIn(0, 255)
+                        val r = safeToByte(outFloats[i] * 255.0f)
+                        val g = safeToByte(outFloats[planeSize + i] * 255.0f)
+                        val b = safeToByte(outFloats[2 * planeSize + i] * 255.0f)
                         outPixels[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
                     }
                     return Bitmap.createBitmap(128, 128, Bitmap.Config.ARGB_8888).apply {
@@ -340,9 +403,9 @@ class FaceSwapPipeline(private val context: Context) {
 
                     val outPixels = IntArray(planeSize)
                     for (i in 0 until planeSize) {
-                        val r = ((outFloats[i] + 1.0f) * 127.5f).coerceIn(0f, 255f).roundToInt()
-                        val g = ((outFloats[planeSize + i] + 1.0f) * 127.5f).coerceIn(0f, 255f).roundToInt()
-                        val b = ((outFloats[2 * planeSize + i] + 1.0f) * 127.5f).coerceIn(0f, 255f).roundToInt()
+                        val r = safeToByte((outFloats[i] + 1.0f) * 127.5f)
+                        val g = safeToByte((outFloats[planeSize + i] + 1.0f) * 127.5f)
+                        val b = safeToByte((outFloats[2 * planeSize + i] + 1.0f) * 127.5f)
                         outPixels[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
                     }
                     Bitmap.createBitmap(512, 512, Bitmap.Config.ARGB_8888).apply {
@@ -362,15 +425,11 @@ class FaceSwapPipeline(private val context: Context) {
         config: SwapConfig,
         onStatus: (String) -> Unit
     ): Result<Bitmap> = withContext(Dispatchers.Default) {
-        var alignedTarget128: Bitmap? = null
-        var alignedTarget512: Bitmap? = null
-        var swapped128: Bitmap? = null
-        var upscaled512: Bitmap? = null
-        var gfpganRaw512: Bitmap? = null
-        var detailed512: Bitmap? = null
-        var toneMatched512: Bitmap? = null
-        var mouthFixed512: Bitmap? = null
-        var sharpened512: Bitmap? = null
+        val tempBitmaps = LinkedHashSet<Bitmap>()
+        fun track(bmp: Bitmap): Bitmap {
+            tempBitmaps.add(bmp)
+            return bmp
+        }
 
         try {
             val t0 = System.currentTimeMillis()
@@ -388,45 +447,49 @@ class FaceSwapPipeline(private val context: Context) {
             val matrix128 = FaceAligner.estimateSimilarityMatrix(targetFace.points5, FaceAligner.INSWAPPER_DST_128)
             val matrix512 = FaceAligner.estimateSimilarityMatrix(targetFace.points5, FaceAligner.GFPGAN_DST_512)
 
-            alignedTarget128 = FaceAligner.warpFace(targetBitmap, matrix128, 128)
-            alignedTarget512 = FaceAligner.warpFace(targetBitmap, matrix512, 512)
+            val alignedTarget128 = track(FaceAligner.warpFace(targetBitmap, matrix128, 128))
+            val alignedTarget512 = track(FaceAligner.warpFace(targetBitmap, matrix512, 512))
 
             onStatus("Generating neural swap (128x128 RGB + emap.bin)...")
-            swapped128 = runInSwapper128(alignedTarget128, meanSourceEmbedding)
-            upscaled512 = Bitmap.createScaledBitmap(swapped128, 512, 512, true)
+            val swapped128 = track(runInSwapper128(alignedTarget128, meanSourceEmbedding))
+            val upscaled512 = track(Bitmap.createScaledBitmap(swapped128, 512, 512, true))
 
-            detailed512 = if (config.useGfpganHd && config.gfpganStrength > 0.01f) {
+            val detailed512: Bitmap = if (config.useGfpganHd && config.gfpganStrength > 0.01f) {
                 onStatus("Restoring 512x512 HD details with GFPGANv1.4...")
-                gfpganRaw512 = runGfpgan512WithFallback(upscaled512)
-                FaceAligner.blendBitmaps512(upscaled512, gfpganRaw512, config.gfpganStrength)
+                val gfpganRaw512 = track(runGfpgan512WithFallback(upscaled512))
+                track(FaceAligner.blendBitmaps512(upscaled512, gfpganRaw512, config.gfpganStrength))
             } else {
-                upscaled512.copy(Bitmap.Config.ARGB_8888, true)
+                upscaled512
             }
 
             onStatus("Transferring YCbCr skin tone & directional lighting...")
-            toneMatched512 = FaceAligner.matchColorAndLighting512(
-                swapped512 = detailed512,
-                targetAligned512 = alignedTarget512,
-                skinToneStrength = config.skinToneStrength,
-                lightingStrength = config.lightingStrength
+            val toneMatched512 = track(
+                FaceAligner.matchColorAndLighting512(
+                    swapped512 = detailed512,
+                    targetAligned512 = alignedTarget512,
+                    skinToneStrength = config.skinToneStrength,
+                    lightingStrength = config.lightingStrength
+                )
             )
 
-            mouthFixed512 = if (config.preserveInnerMouth) {
+            val mouthFixed512: Bitmap = if (config.preserveInnerMouth) {
                 onStatus("Restoring target teeth & tongue inside lips...")
-                FaceAligner.restoreTargetInnerMouth512(
-                    swapped512 = toneMatched512,
-                    targetAligned512 = alignedTarget512,
-                    forwardMatrix512 = matrix512,
-                    innerMouthPolygon = targetFace.innerMouthPolygon
+                track(
+                    FaceAligner.restoreTargetInnerMouth512(
+                        swapped512 = toneMatched512,
+                        targetAligned512 = alignedTarget512,
+                        forwardMatrix512 = matrix512,
+                        innerMouthPolygon = targetFace.innerMouthPolygon
+                    )
                 )
             } else {
-                toneMatched512.copy(Bitmap.Config.ARGB_8888, true)
+                toneMatched512
             }
 
-            sharpened512 = if (config.sharpenStrength > 0.02f) {
-                FaceAligner.applyMicroSharpen512(mouthFixed512, config.sharpenStrength)
+            val sharpened512: Bitmap = if (config.sharpenStrength > 0.02f) {
+                track(FaceAligner.applyMicroSharpen512(mouthFixed512, config.sharpenStrength))
             } else {
-                mouthFixed512.copy(Bitmap.Config.ARGB_8888, true)
+                mouthFixed512
             }
 
             onStatus("Compositing with contour-adaptive feathered mask...")
@@ -441,20 +504,16 @@ class FaceSwapPipeline(private val context: Context) {
             )
 
             val elapsedSec = (System.currentTimeMillis() - t0) / 1000f
-            onStatus(String.format("Complete in %.1fs • Drag divider to compare", elapsedSec))
+            onStatus(String.format(Locale.US, "Complete in %.1fs • Drag divider to compare", elapsedSec))
             Result.success(finalOutput)
         } catch (e: Exception) {
             Result.failure(e)
         } finally {
-            alignedTarget128?.recycle()
-            alignedTarget512?.recycle()
-            swapped128?.recycle()
-            upscaled512?.recycle()
-            gfpganRaw512?.recycle()
-            detailed512?.recycle()
-            toneMatched512?.recycle()
-            mouthFixed512?.recycle()
-            sharpened512?.recycle()
+            for (bmp in tempBitmaps) {
+                if (bmp !== targetBitmap && !bmp.isRecycled) {
+                    bmp.recycle()
+                }
+            }
         }
     }
 }
